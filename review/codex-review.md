@@ -1,0 +1,5 @@
+1. **Medium — [Scroll.swift:78](/Users/murtazahasan/vibe/mx-options/app/Sources/Scroll.swift:78).** The thumb wheel handler intercepts every noncontinuous horizontal scroll event before checking modifier keys or identifying its source. **Failure scenario:** with “Swipe between pages” enabled, a horizontal scroll from another mouse—or a modified horizontal scroll—triggers a navigation swipe and is swallowed. Check modifiers before `thumbWheel`, and filter to the MX Master 2S if the event API exposes a reliable device identity. **Confidence: high.**
+
+**Checked:** HID++ response matching and continuation completion, callback and input-buffer lifetimes, gesture state transitions, and smooth-scroll carry and direction handling; no clear defects found.
+
+Overall, the review found one event-routing bug. The other reviewed areas look sound based on the source; I did not run tests.

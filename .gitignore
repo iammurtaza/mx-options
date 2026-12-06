@@ -1,0 +1,12 @@
+.DS_Store
+# build output
+app/build/
+probe/*.app
+probe/probe
+probe/*.txt
+# personal / third-party data kept local only
+backup/
+research/
+# bulky agent run logs and diffs
+review/*.log
+review/*.diff
