@@ -129,10 +129,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateButton() {
         guard let b = mouse.battery else { statusItem.button?.title = ""; return }
-        let text = " \(b.level)%" + (b.charging ? "⚡︎" : "")
-        let low = !b.charging && b.level <= 10
-        statusItem.button?.attributedTitle = NSAttributedString(
-            string: text, attributes: low ? [.foregroundColor: NSColor.systemRed] : [:])
+        // Just the mouse icon normally; the level appears next to it only once it's low (≤ 20%).
+        // The menu always shows the exact level.
+        if b.level <= 20 {
+            let text = " \(b.level)%" + (b.charging ? "⚡︎" : "")
+            let low = !b.charging && b.level <= 10
+            statusItem.button?.attributedTitle = NSAttributedString(
+                string: text, attributes: low ? [.foregroundColor: NSColor.systemRed] : [:])
+        } else {
+            statusItem.button?.title = ""
+        }
         batteryAlerts.update(level: b.level, charging: b.charging, deviceName: mouse.device?.name ?? "Mouse")
     }
 
