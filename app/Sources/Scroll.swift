@@ -103,6 +103,7 @@ final class ScrollWorker: @unchecked Sendable {
     private var thumbAccumulated = 0
     private var thumbLast = -Double.infinity
     private var thumbCooldownUntil = -Double.infinity
+    private var thumbPid: pid_t = -1
 
     // Smooth scrolling
     static let pixelsPerNotch = 40.0     // × speed; about 4 lines of text at speed 1
@@ -214,10 +215,12 @@ final class ScrollWorker: @unchecked Sendable {
         let s = box.get()
         guard fromOurMouse(e, s) else { return pass }
 
-        // Anything with a modifier held is left alone (Shift+wheel = horizontal scroll, ⌘/⌃+wheel = zoom).
+        // Anything with a modifier held is left alone (Shift+wheel = horizontal scroll, ⌘/⌃+wheel = zoom),
+        // and doesn't count towards a thumb-wheel swipe either.
         let modifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
         guard e.flags.isDisjoint(with: modifiers) else {
             if animation != nil { endGlide() }
+            resetThumb()
             return pass
         }
 
@@ -227,7 +230,12 @@ final class ScrollWorker: @unchecked Sendable {
         let app = pid != 0 ? bundleID(pid) : ""
 
         if dx != 0 && dy == 0 {
-            if (s.thumbWheelApps[app] ?? s.thumbWheel) == "swipePages" { return thumbWheel(dx, s) }
+            // Thumb-wheel steps and cooldown belong to one swipe target: a horizontal event for any other
+            // app, or one this app scrolls instead of swiping, starts the count over.
+            // Target unknown: no swipe (it could be any app), and the event is left exactly as it was.
+            let swipe = (s.thumbWheelApps[app] ?? s.thumbWheel) == "swipePages"
+            if !swipe || pid == 0 || pid != thumbPid { resetThumb(); thumbPid = swipe ? pid : -1 }
+            if swipe { return pid != 0 ? thumbWheel(dx, s) : pass }
             guard s.smoothScrolling, pid != 0, !s.excludedApps.contains(app) else { return pass }
             let step = Double(min(abs(dx), 3)) * Self.pixelsPerThumbStep * Self.speed(s)
             glide(dx: dx > 0 ? step : -step, dy: 0, e, pid, s)
@@ -312,6 +320,8 @@ final class ScrollWorker: @unchecked Sendable {
     }
 
     // MARK: Thumb wheel
+
+    private func resetThumb() { thumbPid = -1; thumbAccumulated = 0; thumbCooldownUntil = -.infinity }
 
     private func thumbWheel(_ dx: Int, _ s: ScrollEngine.Settings) -> Unmanaged<CGEvent>? {
         let now = Self.now

@@ -8,11 +8,15 @@ enum CID {
     static let back: UInt16 = 0x53, forward: UInt16 = 0x56, gesture: UInt16 = 0xC3, modeShift: UInt16 = 0xC4
 }
 
+/// Carries a CF object across to the main actor (CF objects are thread-safe to retain and compare).
+struct UncheckedRef<T>: @unchecked Sendable { let value: T; init(_ v: T) { value = v } }
+
 // setCidReporting flag bits (Logitech 0x1B04 v4; also documented by lazy-mouse/Solaar):
 // divert 0x01, dvalid 0x02, persist 0x04, pvalid 0x08, rawXY 0x10, rvalid 0x20.
 private enum Divert {
     static let on: UInt8 = 0x03            // divert + dvalid
     static let onWithRawXY: UInt8 = 0x33   // + rawXY + rvalid (gesture button movement)
+    static let onNoRawXY: UInt8 = 0x23     // divert, explicitly without raw XY (click-only gesture button)
     static let off: UInt8 = 0x22           // dvalid + rvalid with both bits clear → native behaviour
     static let offNotPersistent: UInt8 = 0x2A  // also clears a persistent divert (pvalid, persist 0)
 }
@@ -36,7 +40,6 @@ final class Mouse {
     /// True while buttons are left native because Accessibility (needed to perform actions) is missing.
     private(set) var buttonsHeldNative = false
 
-    private var manager: IOHIDManager?
     private var pressed = Set<UInt16>()
     private var gesture = GestureState()
     private var batteryTimer: Timer?
@@ -44,6 +47,7 @@ final class Mouse {
     private var reapplyRunning = false
     private var reapplyAgain = false
     private var lastRecovery = -Double.infinity
+    private weak var probing: HIDPPDevice?   // the device a probe loop is running for
 
     private struct GestureState {
         var active = false, x = 0, y = 0, fired = false, firedVertical = false
@@ -67,62 +71,140 @@ final class Mouse {
         }
     }
 
-    /// A fully set-up HID manager (matching, callbacks, run loop). Closing a manager drops all of that,
-    /// so every (re)open starts from a fresh one.
-    private func makeManager() -> IOHIDManager {
+    /// A HID manager, its own HID thread, and the context its callbacks carry; created, used and closed
+    /// only on that thread.
+    private final class ManagerHandle: @unchecked Sendable {
+        let manager: IOHIDManager
+        let thread: HIDThread
+        let generation: Int
+        unowned let mouse: Mouse   // the app's one Mouse outlives every manager
+        init(_ m: IOHIDManager, _ thread: HIDThread, _ generation: Int, _ mouse: Mouse) {
+            manager = m; self.thread = thread; self.generation = generation; self.mouse = mouse
+        }
+    }
+    private var manager: ManagerHandle?
+    private var managerGeneration = 0
+
+    /// HID thread: a HID manager with matching and callbacks, not yet opened or scheduled. Closing a
+    /// manager drops all of that, so every (re)open starts from a fresh one. Callbacks inspect the device
+    /// here and hand the result to the main actor, tagged with the manager's generation so a replaced
+    /// manager's are dropped.
+    nonisolated private static func makeManager(_ thread: HIDThread, _ generation: Int, _ mouse: Mouse) -> ManagerHandle {
         let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDManagerSetDeviceMatching(m, [kIOHIDVendorIDKey: kLogitechVID, kIOHIDProductIDKey: 0xB019] as CFDictionary)
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let h = ManagerHandle(m, thread, generation, mouse)
+        let ctx = Unmanaged.passUnretained(h).toOpaque()   // h lives until closeManager, after the last callback
         IOHIDManagerRegisterDeviceMatchingCallback(m, { ctx, _, _, dev in
-            let me = Unmanaged<Mouse>.fromOpaque(ctx!).takeUnretainedValue()
-            MainActor.assumeIsolated { me.attach(dev) }
+            let h = Unmanaged<ManagerHandle>.fromOpaque(ctx!).takeUnretainedValue()
+            guard let info = HIDPPDevice.inspect(dev, on: h.thread) else { return }
+            let mouse = h.mouse, gen = h.generation
+            onMain { mouse.attach(info, generation: gen) }
         }, ctx)
         IOHIDManagerRegisterDeviceRemovalCallback(m, { ctx, _, _, dev in
-            let me = Unmanaged<Mouse>.fromOpaque(ctx!).takeUnretainedValue()
-            MainActor.assumeIsolated { me.detach(dev) }
+            let h = Unmanaged<ManagerHandle>.fromOpaque(ctx!).takeUnretainedValue()
+            let mouse = h.mouse, gen = h.generation, ref = UncheckedRef(dev)
+            onMain { mouse.detach(ref.value, generation: gen) }
         }, ctx)
-        IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        return m
+        return h
     }
 
-    /// Opens a fresh HID manager (closing any old one); if Input Monitoring isn't granted yet, keeps
-    /// checking and connects by itself once it is (no relaunch needed).
+    /// The manager's thread: closes it (no callback runs afterwards: same thread, unscheduled first), then
+    /// ends the thread. If the thread is stuck on a stalled device, it stays stuck alone.
+    nonisolated private static func retire(_ h: ManagerHandle, scheduled: Bool) {
+        h.thread.async {
+            if scheduled { IOHIDManagerUnscheduleFromRunLoop(h.manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue) }
+            IOHIDManagerClose(h.manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
+        h.thread.retire()
+    }
+
+    /// HID thread: the devices the manager has now.
+    nonisolated private static func inspectAll(_ h: ManagerHandle) -> [HIDPPDevice.Info] {
+        ((IOHIDManagerCopyDevices(h.manager) as? Set<IOHIDDevice>) ?? []).compactMap { HIDPPDevice.inspect($0, on: h.thread) }
+    }
+
+    /// Opens a fresh HID manager on a fresh HID thread (retiring any old one); if Input Monitoring isn't
+    /// granted yet, keeps checking and connects by itself once it is (no relaunch needed). The IOHID work
+    /// happens on the HID thread; the outcome comes back here.
     private func openManager() {
-        if let old = manager { IOHIDManagerClose(old, IOOptionBits(kIOHIDOptionsTypeNone)); manager = nil }
-        let m = makeManager()
-        let r = IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
-        // IOKit can report the manager open even when the devices themselves were refused, so also
-        // require the Input Monitoring grant before trusting it.
-        let granted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
-        if r == kIOReturnSuccess && granted { manager = m; rescan(); return }
-        IOHIDManagerClose(m, IOOptionBits(kIOHIDOptionsTypeNone))
-        status = (r == kIOReturnNotPermitted || !granted) ? "Needs Input Monitoring permission" : String(format: "Can't open HID (0x%08X)", r)
+        if let d = device { d.invalidate(); device = nil; resetInputState() }   // it belonged to the old manager
+        if let old = manager { Self.retire(old, scheduled: true) }
+        manager = nil
+        managerGeneration += 1
+        let gen = managerGeneration
+        let thread = HIDThread()
+        thread.async { [self] in
+            // Permission first, and schedule only after a successful open: a manager scheduled and then
+            // unscheduled before its first enumeration ran is never freed (IOHIDManager.c).
+            guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else {
+                thread.retire()
+                onMain { self.managerOpened(nil, gen, kIOReturnNotPermitted, []) }
+                return
+            }
+            let h = Self.makeManager(thread, gen, self)
+            let r = IOHIDManagerOpen(h.manager, IOOptionBits(kIOHIDOptionsTypeNone))
+            guard r == kIOReturnSuccess else {
+                Self.retire(h, scheduled: false)
+                onMain { self.managerOpened(nil, gen, r, []) }
+                return
+            }
+            IOHIDManagerScheduleWithRunLoop(h.manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+            let found = Self.inspectAll(h)
+            onMain { self.managerOpened(h, gen, r, found) }
+        }
+    }
+
+    private func managerOpened(_ h: ManagerHandle?, _ gen: Int, _ r: IOReturn, _ found: [HIDPPDevice.Info]) {
+        guard gen == managerGeneration else {   // replaced meanwhile
+            if let h { Self.retire(h, scheduled: true) }
+            return
+        }
+        if let h { manager = h; attachFound(found); return }
+        status = r == kIOReturnNotPermitted ? "Needs Input Monitoring permission" : String(format: "Can't open HID (0x%08X)", r)
         onChange()
         Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.openManager() }
+            MainActor.assumeIsolated { if self?.managerGeneration == gen { self?.openManager() } }
         }
     }
 
     /// Drops any half-attached device and attaches whatever is connected now.
     private func rescan() {
         if let d = device { d.invalidate(); device = nil }
-        if let m = manager { for ref in (IOHIDManagerCopyDevices(m) as? Set<IOHIDDevice>) ?? [] { attach(ref) } }
+        guard let h = manager else { return }
+        let gen = managerGeneration
+        h.thread.async { [self] in
+            let found = Self.inspectAll(h)
+            onMain { if gen == self.managerGeneration { self.attachFound(found) } }
+        }
+    }
+
+    private func attachFound(_ found: [HIDPPDevice.Info]) {
+        for info in found { attach(info, generation: managerGeneration) }
         if device == nil { status = "Mouse not found (is it on and paired?)" }
         onChange()
     }
 
-    private func attach(_ ref: IOHIDDevice) {
-        let pid = (IOHIDDeviceGetProperty(ref, kIOHIDProductIDKey as CFString) as? Int) ?? 0
-        guard !closing, device == nil, Self.supportedProductIDs.contains(pid), let d = HIDPPDevice(ref) else { return }
+    private func attach(_ info: HIDPPDevice.Info, generation: Int) {
+        guard generation == managerGeneration, !closing, device == nil,
+              Self.supportedProductIDs.contains(info.productID) else { return }
+        let d = HIDPPDevice(info)
         device = d
         status = "Connecting to \(d.name)…"
         d.onNotification = { [weak self] f, e, p in self?.notification(f, e, p) }
         onChange()
-        Task { await self.configure() }
+        d.onTimeout = { [weak self, weak d] in if let self, let d { self.probeUntilAnswered(d) } }
+        d.afterRegistration { [weak self] in
+            // Checked inside the task, right before configure() reads `device`: a removal and a new
+            // attach may land on the main queue between this callback and the task starting.
+            Task { [weak self] in
+                guard let self, self.device === d else { return }
+                await self.configure()
+            }
+        }
     }
 
-    private func detach(_ ref: IOHIDDevice) {
-        guard let d = device, d.ref === ref else { return }
+    private func detach(_ ref: IOHIDDevice, generation: Int) {
+        guard generation == managerGeneration, let d = device, d.ref === ref else { return }
         d.invalidate()
         device = nil
         resetInputState()
@@ -187,6 +269,24 @@ final class Mouse {
             resetInputState()
             await applyAll()
             await refresh()
+        }
+    }
+
+    /// After any unanswered request, keep pinging every 5 s until the mouse answers or checkAlive gives up
+    /// on the session, instead of waiting for the next menu action or the 10-minute battery read. (A write
+    /// stuck in IOKit also stalls input, so nothing else would notice.) The ping queues behind a stuck
+    /// write and times out too, so the three-in-a-row threshold is reached within seconds.
+    private func probeUntilAnswered(_ d: HIDPPDevice) {
+        guard probing !== d, device === d, !closing else { return }
+        probing = d
+        Task { [weak self] in
+            while let self, self.device === d, !self.closing, d.consecutiveTimeouts > 0 {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard self.device === d, !self.closing else { break }
+                _ = await d.ping()
+                self.checkAlive(d)
+            }
+            if self?.probing === d { self?.probing = nil }
         }
     }
 
@@ -295,11 +395,14 @@ final class Mouse {
         // go dead. Leave everything native until it's granted (AppDelegate re-applies when that changes).
         let canAct = AXIsProcessTrusted()
         buttonsHeldNative = !canAct
-        let gestureUsed = [c.gestureClick, c.gestureUp, c.gestureDown, c.gestureLeft, c.gestureRight].contains { $0 != "none" }
+        // Raw XY (movement while held) only when a direction does something; a click-only setup diverts
+        // the button without it, so movement can never cancel the click.
+        let directionsUsed = Self.directionsUsed(c)
+        let gestureFlags = directionsUsed ? Divert.onWithRawXY : (c.gestureClick != "none" ? Divert.onNoRawXY : Divert.off)
         // The mode-shift button is left native: the mouse's own firmware then toggles ratchet/free-spin.
         let plan: [(UInt16, UInt8)] = [(CID.back, canAct ? Divert.on : Divert.off),
                                        (CID.forward, canAct ? Divert.on : Divert.off),
-                                       (CID.gesture, canAct && gestureUsed ? Divert.onWithRawXY : Divert.off),
+                                       (CID.gesture, canAct ? gestureFlags : Divert.off),
                                        (CID.modeShift, Divert.off)]
         var ok = true
         for (cid, flags) in plan where !closing {
@@ -314,7 +417,7 @@ final class Mouse {
     /// The caller bounds the total time.
     func shutdown() async {
         closing = true
-        device?.noRetries = true   // the in-flight apply gets one attempt per request, no more
+        device?.beginShutdown()   // pending reads/applies fail at once; only the restore below goes to the mouse
         await serialized(force: true) { [self] in
             guard let d = device, d.featureIndex[0x1B04] != nil else { return true }
             // One short attempt per button first (a BLE round trip takes tens of ms), so a lost answer for
@@ -416,8 +519,13 @@ final class Mouse {
     /// Options+ "window navigation" preset paces left/right repeats at 400 ms (research/mx2s-assignments.json).
     private static let horizontalRepeat = 0.4
 
+    private static func directionsUsed(_ c: Config) -> Bool {
+        [c.gestureUp, c.gestureDown, c.gestureLeft, c.gestureRight].contains { $0 != "none" }
+    }
+
     private func move(_ dx: Int, _ dy: Int) {
-        guard gesture.active else { return }
+        // Raw XY that's still on from an earlier setup must not turn a click into a "stroke".
+        guard gesture.active, Self.directionsUsed(store.config) else { return }
         if gesture.skipFirstSample { gesture.skipFirstSample = false; return }
         let c = store.config, t = max(c.gestureThreshold, 20)
         gesture.x += dx
@@ -429,16 +537,16 @@ final class Mouse {
                 return
             }
             // Left/right can repeat while held: one desktop per stretch of movement, at most every 400 ms.
-            let action = sign < 0 ? c.gestureLeft : c.gestureRight
-            Actions.perform(action)
-            if action != "none" { gesture.fired = true }
+            // A recognized stroke cancels the click even when its direction is set to "Do nothing" (with
+            // every direction on "Do nothing" there's no raw XY and move() ignores movement).
+            Actions.perform(sign < 0 ? c.gestureLeft : c.gestureRight)
+            gesture.fired = true
             gesture.lastHorizontal = Self.now
             gesture.x -= sign * t      // keep the remainder of the stroke
             gesture.y = 0
         } else if abs(gesture.y) >= t && abs(gesture.y) > abs(gesture.x) && !gesture.firedVertical {
-            let action = gesture.y < 0 ? c.gestureUp : c.gestureDown
-            Actions.perform(action)
-            if action != "none" { gesture.fired = true; gesture.firedVertical = true }
+            Actions.perform(gesture.y < 0 ? c.gestureUp : c.gestureDown)
+            gesture.fired = true; gesture.firedVertical = true
             gesture.x = 0; gesture.y = 0
         }
     }

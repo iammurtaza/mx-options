@@ -107,21 +107,24 @@ enum Actions {
         "left": 123, "right": 124, "down": 125, "up": 126,
     ]
 
-    /// "cmd+shift+4", "ctrl+left", "cmd+[" …
+    /// "cmd+shift+4", "ctrl+left", "cmd+[" … Strict: any unknown part, or anything but exactly one key,
+    /// rejects the whole shortcut (a typo like "cmd+shfit+q" must not turn into ⌘Q).
     static func shortcut(_ spec: String) {
         var flags: CGEventFlags = []
-        var key: CGKeyCode?
-        for part in spec.lowercased().split(separator: "+") {
+        var keys: [CGKeyCode] = []
+        for part in spec.lowercased().split(separator: "+", omittingEmptySubsequences: false) {
             switch part.trimmingCharacters(in: .whitespaces) {
             case "cmd", "command": flags.insert(.maskCommand)
             case "shift": flags.insert(.maskShift)
             case "opt", "option", "alt": flags.insert(.maskAlternate)
             case "ctrl", "control": flags.insert(.maskControl)
             case "fn": flags.insert(.maskSecondaryFn)
-            case let k: key = keyCodes[k]
+            case let k:
+                guard let code = keyCodes[k] else { mxLog("can't parse shortcut \(spec): unknown \"\(k)\""); return }
+                keys.append(code)
             }
         }
-        guard let k = key else { mxLog("can't parse shortcut \(spec)"); return }
+        guard keys.count == 1, let k = keys.first else { mxLog("can't parse shortcut \(spec): needs exactly one key"); return }
         if (123...126).contains(k) { flags.insert(.maskSecondaryFn) }
         postKey(k, flags: flags)
     }

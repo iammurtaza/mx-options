@@ -5,8 +5,9 @@
 //   unreliable on recent macOS (same finding as github.com/RRY/lazy-mouse, MIT).
 // The vendor collection is one usage pair on the same IOHIDDevice as the mouse and keyboard
 // collections, so the input-report callback also sees every pointer report: only report 0x11 is HID++.
+// Every IOHID call except the write runs on HIDThread (see there for why); the write has its own queue.
 import Foundation
-import IOKit.hid
+@preconcurrency import IOKit.hid  // IOHIDDevice/Element/Value are captured by the write queue (CF objects, used immutably)
 
 let kLogitechVID = 0x046D
 
@@ -19,8 +20,8 @@ final class HIDPPDevice {
     /// which lets the scroll tap tell this mouse's events from any other pointing device's.
     let serviceID: UInt64
     private let output: IOHIDElement
-    private let inbuf: UnsafeMutablePointer<UInt8>
-    private var callbackContext: UnsafeMutableRawPointer?
+    private let sink: InputSink
+    private let thread: HIDThread   // the thread of the manager that found this device
     private var invalidated = false
     private var waiter: Waiter?
     private var nextID = 0
@@ -28,6 +29,8 @@ final class HIDPPDevice {
     private var tail: Task<Void, Never>?
     private(set) var featureIndex: [UInt16: UInt8] = [:]
     var onNotification: ((_ featIdx: UInt8, _ event: UInt8, _ params: [UInt8]) -> Void)?
+    /// Called when a request finally gets no answer (after its retry).
+    var onTimeout: (() -> Void)?
 
     // Health counters: requests that got no answer in a row, and totals the caller can compare
     // before/after a batch (a rejected setting is permanent; timeouts and a mouse that stays busy
@@ -35,14 +38,22 @@ final class HIDPPDevice {
     private(set) var consecutiveTimeouts = 0
     private(set) var timeouts = 0
     private(set) var rejections = 0
-    /// Set when quitting: no retries, so restoring the buttons gets the remaining time.
-    var noRetries = false
+    /// Set when quitting (beginShutdown): no retries, and every request except an urgent one fails at
+    /// once, so restoring the buttons gets the remaining time.
+    private(set) var noRetries = false
+    private var shuttingDown = false
+    /// Writes go out from here. IOHIDDeviceSetValue is synchronous (the WithCallback variant is too:
+    /// IOHIDFamily ignores its callback and timeout), so a stalled BLE write must not block the main thread.
+    /// One queue per device, so a write stuck on an old connection can't hold up a new one.
+    private let writeQueue = DispatchQueue(label: "local.mx-options.hidpp-write", qos: .userInitiated)
 
     fileprivate enum Reply { case ok([UInt8]), error(UInt8), timeout, closed }
     private struct Waiter {
         let feat: UInt8, funcSw: UInt8, id: Int
+        let urgent: Bool, replyTimeout: Double
+        let write: WriteContext
         let cont: CheckedContinuation<Reply, Never>
-        let deadline: Task<Void, Never>
+        var deadline: Task<Void, Never>
     }
 
     /// HID++ 2.0 error codes worth naming in the log.
@@ -51,8 +62,14 @@ final class HIDPPDevice {
         6: "invalid feature index", 7: "invalid function", 8: "busy", 9: "unsupported",
     ]
 
-    /// Returns nil unless the device exposes the HID++ vendor collection.
-    init?(_ ref: IOHIDDevice) {
+    /// What the HID thread found out about a matched device; nil unless it exposes the HID++ vendor collection.
+    struct Info: @unchecked Sendable {   // CF objects, used immutably
+        let ref: IOHIDDevice, output: IOHIDElement, productID: Int, name: String, serviceID: UInt64
+        let thread: HIDThread
+    }
+
+    /// Runs on HIDThread (it reads device properties, which IOHIDFamily may guard with the device lock).
+    nonisolated static func inspect(_ ref: IOHIDDevice, on thread: HIDThread) -> Info? {
         let pairs = (IOHIDDeviceGetProperty(ref, kIOHIDDeviceUsagePairsKey as CFString) as? [[String: Int]]) ?? []
         guard pairs.contains(where: { ($0[kIOHIDDeviceUsagePageKey] ?? 0) == 0xFF43 }) else { return nil }
         let els = (IOHIDDeviceCopyMatchingElements(ref, nil, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement]) ?? []
@@ -60,37 +77,59 @@ final class HIDPPDevice {
             IOHIDElementGetUsagePage($0) >= 0xFF00 && IOHIDElementGetType($0) == kIOHIDElementTypeOutput
                 && IOHIDElementGetReportID($0) == 0x11 && IOHIDElementGetReportCount($0) == 19 && IOHIDElementGetReportSize($0) == 8
         }) else { return nil }
-        self.ref = ref
-        self.output = out
-        self.inbuf = .allocate(capacity: 64)
-        self.productID = (IOHIDDeviceGetProperty(ref, kIOHIDProductIDKey as CFString) as? Int) ?? 0
-        self.name = ((IOHIDDeviceGetProperty(ref, kIOHIDProductKey as CFString) as? String) ?? "Logitech mouse")
-            .trimmingCharacters(in: .whitespaces)
         var entryID: UInt64 = 0
         IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(ref), &entryID)
-        self.serviceID = entryID
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
-        callbackContext = ctx
-        IOHIDDeviceRegisterInputReportCallback(ref, inbuf, 64, { ctx, _, _, _, reportID, report, length in
-            // Pointer/keyboard reports share this callback; drop them before any copying or actor hop.
-            guard reportID == 0x11, let ctx else { return }
-            let dev = Unmanaged<HIDPPDevice>.fromOpaque(ctx).takeUnretainedValue()
-            let bytes = Array(UnsafeBufferPointer(start: report, count: length))
-            MainActor.assumeIsolated { dev.handle(bytes) }
-        }, ctx)
+        return Info(ref: ref, output: out,
+                    productID: (IOHIDDeviceGetProperty(ref, kIOHIDProductIDKey as CFString) as? Int) ?? 0,
+                    name: ((IOHIDDeviceGetProperty(ref, kIOHIDProductKey as CFString) as? String) ?? "Logitech mouse")
+                        .trimmingCharacters(in: .whitespaces),
+                    serviceID: entryID, thread: thread)
     }
 
-    /// Must be called before dropping the device. Unregisters the input callback (IOKit matches the
-    /// registration by its context, so pass the same one), fails any in-flight request, and frees the
-    /// report buffer once input delivery has drained.
+    init(_ info: Info) {
+        ref = info.ref
+        output = info.output
+        productID = info.productID
+        name = info.name
+        serviceID = info.serviceID
+        thread = info.thread
+        let sink = InputSink()
+        self.sink = sink
+        sink.device = self
+        // The sink and its buffer are never freed (a few dozen bytes per connection): IOKit keeps the buffer
+        // installed after the callback is unregistered and copies reports into it before checking for a
+        // callback (IOHIDDeviceClass), possibly late, after waiting for the device lock.
+        let ref = ref
+        thread.async {
+            let ctx = Unmanaged.passRetained(sink).toOpaque()
+            IOHIDDeviceRegisterInputReportCallback(ref, sink.buffer, InputSink.size, { ctx, _, _, _, reportID, report, length in
+                // Pointer/keyboard reports share this callback; drop them before any copying or thread hop.
+                guard reportID == 0x11, let ctx else { return }
+                let sink = Unmanaged<InputSink>.fromOpaque(ctx).takeUnretainedValue()
+                let bytes = Array(UnsafeBufferPointer(start: report, count: length))
+                onMain { sink.device?.handle(bytes) }
+            }, ctx)
+        }
+    }
+
+    /// Runs `block` on the main actor once the input callback is registered (writes go out on another
+    /// queue, so a request sent earlier could get its reply before anyone listens).
+    func afterRegistration(_ block: @escaping @MainActor () -> Void) {
+        let b = UncheckedRef(block)
+        thread.async { onMain { b.value() } }
+    }
+
+    /// Must be called before dropping the device. Fails the request in flight (cancelling its write and,
+    /// through finish(), every write still queued behind it), then unregisters the input callback on the
+    /// HID thread (IOKit matches the registration by its context). The sink stays alive (see init).
     func invalidate() {
         guard !invalidated else { return }
         invalidated = true
-        IOHIDDeviceRegisterInputReportCallback(ref, inbuf, 64, nil, callbackContext)
-        callbackContext = nil
-        if let w = waiter { waiter = nil; w.deadline.cancel(); w.cont.resume(returning: .closed) }
-        let buffer = inbuf
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { buffer.deallocate() }
+        if let w = waiter { finish(w.id, .closed) }
+        let ref = ref, sink = sink
+        thread.async {
+            IOHIDDeviceRegisterInputReportCallback(ref, sink.buffer, InputSink.size, nil, Unmanaged.passUnretained(sink).toOpaque())
+        }
     }
 
     /// Ping, then look up the feature indexes we use. Fails (so the caller retries) if any lookup
@@ -105,6 +144,9 @@ final class HIDPPDevice {
         featureIndex = found
         return true
     }
+
+    /// Root feature ping: any answer proves the link is alive.
+    func ping() async -> Bool { await call(0x00, 1, [0, 0, 0x5A]) != nil }
 
     func call(feature: UInt16, _ fn: UInt8, _ params: [UInt8] = []) async -> [UInt8]? {
         guard let idx = featureIndex[feature] else { return nil }
@@ -138,6 +180,7 @@ final class HIDPPDevice {
                 timeoutRetries += 1
             case .timeout:
                 consecutiveTimeouts += 1
+                onTimeout?()
                 timeouts += 1
                 return nil
             case .closed:
@@ -146,20 +189,29 @@ final class HIDPPDevice {
         }
     }
 
-    /// A single attempt with a short deadline and no retries (used when quitting).
+    /// Quitting: fail the request on the wire and every queued one right away (each takes no time once
+    /// it reaches the front), so only the urgent restore requests that follow use the quit deadline.
+    func beginShutdown() {
+        noRetries = true
+        shuttingDown = true
+        if let w = waiter, !w.urgent { finish(w.id, .closed) }
+    }
+
+    /// A single urgent attempt with a short deadline and no retries (restoring buttons when quitting).
     func callOnce(feature: UInt16, _ fn: UInt8, _ params: [UInt8], timeout: Double) async -> Bool {
         guard let idx = featureIndex[feature] else { return false }
-        if case .ok = await enqueue(idx, fn, params, timeout: timeout) { return true }
+        if case .ok = await enqueue(idx, fn, params, timeout: timeout, urgent: true) { return true }
         return false
     }
 
     /// One request on the wire at a time. Each gets the next software id (1…15), so a late reply to a
     /// timed-out request can't be mistaken for the reply to the next one.
-    private func enqueue(_ feat: UInt8, _ fn: UInt8, _ params: [UInt8], timeout: Double = 1.5) async -> Reply {
+    private func enqueue(_ feat: UInt8, _ fn: UInt8, _ params: [UInt8], timeout: Double = 1.5,
+                         urgent: Bool = false) async -> Reply {
         let previous = tail
         let task = Task<Reply, Never> { @MainActor in
             await previous?.value
-            return await self.send(feat, fn, params, timeout: timeout)
+            return await self.send(feat, fn, params, timeout: timeout, urgent: urgent)
         }
         tail = Task { _ = await task.value }
         return await task.value
@@ -173,44 +225,63 @@ final class HIDPPDevice {
         return b
     }
 
-    private func send(_ feat: UInt8, _ fn: UInt8, _ params: [UInt8], timeout: Double) async -> Reply {
-        if invalidated { return .closed }
+    private func send(_ feat: UInt8, _ fn: UInt8, _ params: [UInt8], timeout: Double, urgent: Bool) async -> Reply {
+        if invalidated || (shuttingDown && !urgent) { return .closed }
         let b = body(feat, fn, params)
         nextID += 1
         let id = nextID
         return await withCheckedContinuation { cont in
-            // The timeout starts before the write, so a stalled write can't extend it.
-            let deadline = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if !Task.isCancelled { self.finish(id, .timeout) }
-            }
-            waiter = Waiter(feat: feat, funcSw: b[2], id: id, cont: cont, deadline: deadline)
-            write(b, id: id)
+            // An ordinary request's timeout starts before the write, so a stalled write can't extend it (and
+            // on timeout its write is cancelled if it hasn't gone out yet, so no backlog builds up behind a stall).
+            // An urgent one gets a longer outer deadline here and its own reply timeout once its write starts.
+            let deadline = startDeadline(id, urgent ? max(timeout, 4) : timeout)
+            let ctx = WriteContext(device: self, id: id, urgent: urgent)
+            waiter = Waiter(feat: feat, funcSw: b[2], id: id, urgent: urgent, replyTimeout: timeout, write: ctx, cont: cont, deadline: deadline)
+            write(b, ctx)
         }
     }
 
-    /// Asynchronous element write with its own deadline, so a stalled BLE write never blocks the main
-    /// thread. If it can't even be queued the request fails (and call() retries it once).
-    private func write(_ b: [UInt8], id: Int) {
+    private func startDeadline(_ id: Int, _ timeout: Double) -> Task<Void, Never> {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            if !Task.isCancelled { self.finish(id, .timeout) }
+        }
+    }
+
+    /// An urgent (restore) request's reply deadline starts when its write actually goes out, so a stalled
+    /// write ahead of it can't use up its time while it waits; the quit deadline still bounds the total.
+    fileprivate func writeStarted(_ ctx: WriteContext) {
+        guard ctx.urgent, var w = waiter, w.id == ctx.id else { return }
+        w.deadline.cancel()
+        w.deadline = startDeadline(ctx.id, w.replyTimeout)
+        waiter = w
+    }
+
+    /// Element write on the device's write queue; the request's deadline runs on the main actor, so a
+    /// stalled write only costs that request its timeout. A write whose request has already finished
+    /// (timed out, failed, or the device went away / is quitting) is skipped. A failed write fails the
+    /// request at once (and call() retries it once).
+    private func write(_ b: [UInt8], _ ctx: WriteContext) {
         guard !invalidated,
               let v = IOHIDValueCreateWithBytes(kCFAllocatorDefault, output, mach_absolute_time(), b, b.count)
-        else { finish(id, .closed); return }
-        let box = Unmanaged.passRetained(WriteContext(device: self, id: id)).toOpaque()
-        let queued = IOHIDDeviceSetValueWithCallback(ref, output, v, 1.0, { ctx, result, _, _ in
-            let w = Unmanaged<WriteContext>.fromOpaque(ctx!).takeRetainedValue()
-            if result != kIOReturnSuccess {
-                MainActor.assumeIsolated { w.device?.finish(w.id, .timeout) }
+        else { finish(ctx.id, .closed); return }
+        let ref = ref, output = output
+        writeQueue.async {
+            guard ctx.begin() else { return }
+            if ctx.urgent { onMain { ctx.device?.writeStarted(ctx) } }
+            let result = IOHIDDeviceSetValue(ref, output, v)
+            guard result != kIOReturnSuccess else { return }
+            onMain {
+                mxLog("HID++ write failed: 0x\(String(UInt32(bitPattern: result), radix: 16))")
+                ctx.device?.finish(ctx.id, .timeout)
             }
-        }, box)
-        if queued != kIOReturnSuccess {
-            Unmanaged<WriteContext>.fromOpaque(box).release()
-            finish(id, .timeout)
         }
     }
 
     fileprivate func finish(_ id: Int, _ reply: Reply) {
         guard let w = waiter, w.id == id else { return }
         waiter = nil
+        w.write.cancel()   // not sent yet → never sent
         w.deadline.cancel()
         w.cont.resume(returning: reply)
     }
@@ -232,8 +303,22 @@ final class HIDPPDevice {
     }
 }
 
-private final class WriteContext {
+/// One write: `device` is only read on the main actor; `state` is shared with the write queue.
+private final class WriteContext: @unchecked Sendable {
     weak var device: HIDPPDevice?
-    let id: Int
-    init(device: HIDPPDevice, id: Int) { self.device = device; self.id = id }
+    let id: Int, urgent: Bool
+    private let lock = NSLock()
+    private var cancelled = false, started = false
+    init(device: HIDPPDevice, id: Int, urgent: Bool) { self.device = device; self.id = id; self.urgent = urgent }
+    /// Write queue: true if the write may go out (it wasn't cancelled first).
+    func begin() -> Bool { lock.lock(); defer { lock.unlock() }; started = !cancelled; return started }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+}
+
+/// Input-report context and buffer; deliberately never released (see HIDPPDevice.init).
+private final class InputSink: @unchecked Sendable {
+    static let size = 64
+    weak var device: HIDPPDevice?   // set once on the main actor before registration, read there only
+    let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
+    deinit { buffer.deallocate() }
 }
