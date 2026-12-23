@@ -34,8 +34,7 @@ final class Mouse {
     private(set) var status = "Looking for mouse…" { didSet { if status != oldValue { mxLog("status: \(status)") } } }
     private(set) var battery: (level: Int, charging: Bool)?
     private(set) var dpiRange: ClosedRange<Int> = 200...4000
-    private(set) var deviceWheelMode: Int?   // 1 free-spin, 2 ratchet (as last read from the mouse)
-    /// Set when the mouse refused a change made from the menu; shown as a warning.
+    /// Set when the mouse didn't take a change made from the menu; shown as a warning.
     private(set) var applyProblem: String?
     /// True while buttons are left native because Accessibility (needed to perform actions) is missing.
     private(set) var buttonsHeldNative = false
@@ -44,8 +43,12 @@ final class Mouse {
     private var gesture = GestureState()
     private var batteryTimer: Timer?
     private var closing = false
-    private var reapplyRunning = false
-    private var reapplyAgain = false
+    private var screenLocked = false
+    private var configureTask: Task<Void, Never>?
+    private var needsConfigure = false   // the mouse may not have all our settings yet
+    /// Accessibility state the button setup on the mouse was last confirmed for; nil = unknown.
+    private var divertsConfirmedFor: Bool?
+    private var divertUpdateRunning = false
     private var lastRecovery = -Double.infinity
     private weak var probing: HIDPPDevice?   // the device a probe loop is running for
 
@@ -189,17 +192,14 @@ final class Mouse {
               Self.supportedProductIDs.contains(info.productID) else { return }
         let d = HIDPPDevice(info)
         device = d
+        d.paused = screenLocked
+        divertsConfirmedFor = nil
         status = "Connecting to \(d.name)…"
         d.onNotification = { [weak self] f, e, p in self?.notification(f, e, p) }
         onChange()
         d.onTimeout = { [weak self, weak d] in if let self, let d { self.probeUntilAnswered(d) } }
         d.afterRegistration { [weak self] in
-            // Checked inside the task, right before configure() reads `device`: a removal and a new
-            // attach may land on the main queue between this callback and the task starting.
-            Task { [weak self] in
-                guard let self, self.device === d else { return }
-                await self.configure()
-            }
+            if let self, self.device === d { self.startConfigure() }
         }
     }
 
@@ -209,9 +209,16 @@ final class Mouse {
         device = nil
         resetInputState()
         battery = nil
-        deviceWheelMode = nil
+        applyProblem = nil
         status = "Mouse disconnected"
         onChange()
+        // A quick reconnect can show up before the old connection is removed, and attach() ignored it then.
+        guard let h = manager else { return }
+        let gone = UncheckedRef(ref)
+        h.thread.async { [self] in
+            let found = Self.inspectAll(h).filter { $0.ref !== gone.value }
+            onMain { for info in found { self.attach(info, generation: generation) } }
+        }
     }
 
     private func resetInputState() {
@@ -219,40 +226,54 @@ final class Mouse {
         gesture.active = false
     }
 
-    private func configure(attempt: Int = 1) async {
-        guard !closing, let d = device else { return }
-        guard await d.discover(), device === d else {
-            guard device === d else { return }   // unplugged/replaced while we were waiting
-            status = "\(d.name) is not answering"
-            onChange()
-            checkAlive(d)   // throttled: reopens the connection at most once a minute
-            guard device === d else { return }
+    /// (Re)configures the mouse from scratch: features, all settings, battery. Used for a new connection,
+    /// after wake or unlock, when the mouse asks for it (0x1D4B) and when a change got no answer. A new
+    /// request replaces a run still in progress, so there is only ever one retry loop, and it belongs to
+    /// one connection. While the screen is locked it only notes that this is needed (see setScreenLocked).
+    func startConfigure() {
+        needsConfigure = true
+        configureTask?.cancel()
+        configureTask = nil
+        guard let d = device, !closing else { return }
+        guard !screenLocked else { status = "Waiting for the screen to be unlocked"; return }
+        configureTask = Task { [weak self] in await self?.configure(d) }
+    }
+
+    private func configure(_ d: HIDPPDevice) async {
+        // False once this run was replaced or cancelled, the mouse went away, or we're quitting.
+        func current() -> Bool { !Task.isCancelled && device === d && !closing }
+        var attempt = 1
+        while current() {
+            if await d.discover() {
+                guard current() else { return }
+                if let r = await d.call(feature: 0x2201, 1, [0]) { dpiRange = Self.parseDpiRange(r) ?? dpiRange }
+                guard current() else { return }
+                let timeoutsBefore = d.timeouts
+                let ok = await applyAll()
+                guard current() else { return }
+                if ok || d.timeouts == timeoutsBefore {
+                    // Not ok without a timeout: it answered and refused something. Retrying won't change
+                    // that, so run with what it took.
+                    needsConfigure = false
+                    if ok { applyProblem = nil }
+                    status = ok ? "\(d.name) connected" : "\(d.name) connected (refused some settings)"
+                    onChange()
+                    await refresh()
+                    return
+                }
+                status = "\(d.name) didn't accept settings; retrying"
+                onChange()
+            } else {
+                guard current() else { return }
+                status = "\(d.name) is not answering"
+                onChange()
+                checkAlive(d)   // throttled: reopens the connection at most once a minute
+                guard current() else { return }
+            }
             // e.g. the mouse is still waking up: retry quickly at first, then every 30 s, while it's attached
             try? await Task.sleep(nanoseconds: attempt < 5 ? 3_000_000_000 : 30_000_000_000)
-            if device === d { await configure(attempt: attempt + 1) }
-            return
+            attempt += 1
         }
-        if let r = await d.call(feature: 0x2201, 1, [0]) { dpiRange = Self.parseDpiRange(r) ?? dpiRange }
-        let timeoutsBefore = d.timeouts
-        guard await applyAll(), device === d else {
-            guard device === d, !closing else { return }
-            if d.timeouts == timeoutsBefore {
-                // It answered and refused something: retrying won't change that. Run with what it took.
-                status = "\(d.name) connected (refused some settings)"
-                onChange()
-                await refresh()
-                return
-            }
-            status = "\(d.name) didn't accept settings; retrying"
-            onChange()
-            try? await Task.sleep(nanoseconds: attempt < 5 ? 3_000_000_000 : 30_000_000_000)
-            if device === d { await configure(attempt: attempt + 1) }
-            return
-        }
-        await refresh()
-        guard device === d else { return }
-        status = "\(d.name) connected"
-        onChange()
     }
 
     // MARK: Sleep, wake and silent links
@@ -260,15 +281,40 @@ final class Mouse {
     func systemWillSleep() { resetInputState() }
 
     /// After wake the BLE link may come back without a removal/arrival or a 0x1D4B request, and the
-    /// mouse may have dropped our diverts. Re-apply (or look for it again) once it has had time to reconnect.
+    /// mouse may have dropped our diverts. Reconfigure (or look for it again) once it has had time to reconnect.
     func systemDidWake() {
+        // A run from before the sleep may have written settings the mouse has lost since: it doesn't count.
+        configureTask?.cancel()
+        configureTask = nil
+        needsConfigure = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !closing else { return }
+            guard !closing, !screenLocked else { return }   // still locked: the unlock takes care of it
             if device == nil { rescan(); return }
+            // Unless a reconnect, an unlock or the mouse itself already started one since.
+            if needsConfigure, configureTask == nil { resetInputState(); startConfigure() }
+        }
+    }
+
+    /// While the screen is locked macOS refuses every write to the mouse (kIOReturnNotPermitted), although
+    /// it stays connected and its input still arrives. That is not a dead link: stop talking to it, and
+    /// catch up on unlock.
+    func setScreenLocked(_ locked: Bool) {
+        guard locked != screenLocked else { return }
+        screenLocked = locked
+        device?.paused = locked
+        mxLog("screen \(locked ? "locked: pausing" : "unlocked: resuming")")
+        guard !closing else { return }
+        if locked {
+            configureTask?.cancel()   // needsConfigure stays set if it wasn't done
+            configureTask = nil
+        } else if device == nil {
+            rescan()
+        } else if needsConfigure {
             resetInputState()
-            await applyAll()
-            await refresh()
+            startConfigure()
+        } else {
+            Task { await refresh() }   // the battery level may be stale
         }
     }
 
@@ -277,12 +323,12 @@ final class Mouse {
     /// stuck in IOKit also stalls input, so nothing else would notice.) The ping queues behind a stuck
     /// write and times out too, so the three-in-a-row threshold is reached within seconds.
     private func probeUntilAnswered(_ d: HIDPPDevice) {
-        guard probing !== d, device === d, !closing else { return }
+        guard probing !== d, device === d, !closing, !screenLocked else { return }
         probing = d
         Task { [weak self] in
-            while let self, self.device === d, !self.closing, d.consecutiveTimeouts > 0 {
+            while let self, self.device === d, !self.closing, !self.screenLocked, d.consecutiveTimeouts > 0 {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
-                guard self.device === d, !self.closing else { break }
+                guard self.device === d, !self.closing, !self.screenLocked else { break }
                 _ = await d.ping()
                 self.checkAlive(d)
             }
@@ -293,13 +339,14 @@ final class Mouse {
     /// A link that stops answering without a removal event (Mouser hid_gesture.py does the same check):
     /// after three unanswered requests in a row, drop the session and attach again (at most once a minute).
     private func checkAlive(_ d: HIDPPDevice) {
-        guard device === d, d.consecutiveTimeouts >= 3, Self.now - lastRecovery > 60, !closing else { return }
+        guard device === d, d.consecutiveTimeouts >= 3, Self.now - lastRecovery > 60, !closing, !screenLocked else { return }
         lastRecovery = Self.now
         mxLog("\(d.name) stopped answering; reconnecting")
         d.invalidate()
         device = nil
         resetInputState()
         battery = nil
+        applyProblem = nil
         status = "\(d.name) stopped answering; reconnecting…"
         onChange()
         // Reopen the HID connection itself (a fresh manager) rather than wrapping the stalled handle again.
@@ -327,10 +374,10 @@ final class Mouse {
 
     @discardableResult func applyAll() async -> Bool {
         await serialized { [self] in
-            // Check between steps too, so quitting never waits behind the rest of a full apply.
+            // Check between steps too, so quitting (or a screen lock) never waits behind the rest of a full apply.
             var ok = true
             for step in [dpiNow, smartShiftNow, invertNow, divertsNow] as [() async -> Bool] {
-                guard !closing else { return false }
+                guard !closing, !screenLocked else { return false }
                 ok = await step() && ok
             }
             return ok
@@ -342,10 +389,14 @@ final class Mouse {
     @discardableResult func applyDiverts() async -> Bool { await fromMenu("button setup") { [self] in await divertsNow() } }
 
     private func fromMenu(_ what: String, _ op: @escaping @MainActor () async -> Bool) async -> Bool {
+        let before = device, timeoutsBefore = before?.timeouts ?? 0
         let ok = await serialized(op)
-        if device != nil, !closing {
-            applyProblem = ok ? nil : "The mouse didn't take the new \(what)"
-            if let d = device { checkAlive(d) }
+        if let d = device, d === before, !closing {   // a new connection gets the current settings anyway
+            applyProblem = ok || screenLocked ? nil : "The mouse didn't take the new \(what)"
+            checkAlive(d)
+            // No answer (rather than a refusal): keep trying in the background until the mouse has it
+            // (after the unlock, if the screen was locked meanwhile).
+            if !ok, device === d, d.timeouts > timeoutsBefore { startConfigure() }
             onChange()
         }
         return ok
@@ -370,7 +421,6 @@ final class Mouse {
         var ok = true
         if d.featureIndex[0x2110] != nil { ok = await d.call(feature: 0x2110, 1, params) != nil }
         else if d.featureIndex[0x2111] != nil { ok = await d.call(feature: 0x2111, 2, params) != nil }
-        if ok { deviceWheelMode = Int(params[0]) }
         return ok
     }
 
@@ -389,12 +439,13 @@ final class Mouse {
 
     private func divertsNow() async -> Bool {
         guard let d = device else { return false }
-        guard d.featureIndex[0x1B04] != nil else { return true }
         let c = store.config
         // Without Accessibility the replacement actions can't be posted, so a diverted button would just
-        // go dead. Leave everything native until it's granted (AppDelegate re-applies when that changes).
+        // go dead. Leave everything native until it's granted (reconcileDiverts re-applies when that changes).
         let canAct = AXIsProcessTrusted()
         buttonsHeldNative = !canAct
+        guard d.featureIndex[0x1B04] != nil else { divertsConfirmedFor = canAct; return true }
+        let timeoutsBefore = d.timeouts
         // Raw XY (movement while held) only when a direction does something; a click-only setup diverts
         // the button without it, so movement can never cancel the click.
         let directionsUsed = Self.directionsUsed(c)
@@ -409,7 +460,22 @@ final class Mouse {
             ok = await d.call(feature: 0x1B04, 3, [UInt8(cid >> 8), UInt8(cid & 0xFF), flags, 0, 0, 0]) != nil && ok
         }
         if !canAct { resetInputState() }
+        // No answer means we don't know what the mouse has. A refused divert is settled (the button just
+        // stays native), but a refused hand-back would leave a dead button, so reconcileDiverts keeps trying.
+        if device === d { divertsConfirmedFor = ok || (canAct && d.timeouts == timeoutsBefore) ? canAct : nil }
         return ok
+    }
+
+    /// Called regularly: buttons are only diverted while actions can be posted, so when Accessibility was
+    /// granted or revoked since the mouse last confirmed its button setup, send it again.
+    func reconcileDiverts() {
+        guard device != nil, !needsConfigure, !screenLocked, !closing, !divertUpdateRunning,
+              divertsConfirmedFor != AXIsProcessTrusted() else { return }
+        divertUpdateRunning = true
+        Task {
+            await applyDiverts()
+            divertUpdateRunning = false
+        }
     }
 
     /// Quitting: stop all other writes, wait for any running apply, then hand every button back to the
@@ -435,14 +501,12 @@ final class Mouse {
     }
 
     func refresh() async {
-        guard let d = device, !closing else { return }
+        guard let d = device, !closing, !screenLocked else { return }
         var level: (Int, Bool)?
         if let r = await d.call(feature: 0x1000, 0) { level = Self.battery1000(r) }
         else if let r = await d.call(feature: 0x1004, 1) { level = Self.battery1004(r) }
-        let wheel = await d.call(feature: 0x2110, 0)?.first
         guard device === d else { return }  // replaced or disconnected meanwhile: drop stale results
         if let level { battery = level }
-        if let wheel { deviceWheelMode = Int(wheel) }
         checkAlive(d)
         onChange()
     }
@@ -474,25 +538,9 @@ final class Mouse {
             // Wireless device status: [status, request, reason]. Only request 1 means "software, please
             // reconfigure me" (e.g. after a reconnect); other status reports are informational (Solaar, logiops).
             if event == 0, p.count >= 2, p[1] == 1 {
+                mxLog("the mouse asked to be reconfigured")
                 resetInputState()
-                // A request that arrives while we're re-applying gets one trailing pass, since the
-                // mouse may have reset settings we had already written.
-                if reapplyRunning { reapplyAgain = true; return }
-                reapplyRunning = true
-                Task {
-                    var transientRetries = 0
-                    repeat {
-                        self.reapplyAgain = false
-                        let before = d.timeouts
-                        if !(await self.applyAll()), d.timeouts > before, transientRetries < 3 {
-                            // busy or no answer: try again shortly while it's still the same mouse
-                            transientRetries += 1
-                            try? await Task.sleep(nanoseconds: UInt64(transientRetries) * 2_000_000_000)
-                            self.reapplyAgain = true
-                        }
-                    } while self.reapplyAgain && self.device === d && !self.closing
-                    self.reapplyRunning = false
-                }
+                startConfigure()
             }
         }
     }

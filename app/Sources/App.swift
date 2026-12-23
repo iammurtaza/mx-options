@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         handleSIGTERM()
         mouse.onChange = { [weak self] in self?.updateButton(); self?.pushScrollSettings() }
         store.onChange = { [weak self] in self?.pushScrollSettings() }
+        mouse.setScreenLocked(Self.screenIsLocked())
         mouse.start()
         pushScrollSettings()
         updateButton()
@@ -48,25 +49,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Accessibility state the mouse's diverts were last confirmed for; nil = unknown (a partial failure).
-    private var appliedAccessibility: Bool? = AXIsProcessTrusted()
-    private var divertUpdateRunning = false
-
     private func healthCheck() {
-        let ax = AXIsProcessTrusted()
-        // Buttons are only diverted while actions can be posted. The change counts as handled only once
-        // the mouse acknowledged it; until then every watchdog tick tries again.
-        if ax != appliedAccessibility, !divertUpdateRunning, mouse.device != nil {
-            divertUpdateRunning = true
-            Task {
-                let ok = await mouse.applyDiverts()
-                appliedAccessibility = ok ? !mouse.buttonsHeldNative : nil
-                divertUpdateRunning = false
-            }
-        }
+        mouse.setScreenLocked(Self.screenIsLocked())   // in case a lock/unlock notification was missed
+        mouse.reconcileDiverts()
         pushScrollSettings()
         scroll.checkHealth()
     }
+
+    /// The window server's own flag; the key is only there while the screen is locked.
+    private static func screenIsLocked() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+    }
+
+    @objc private func screenLocked() { mouse.setScreenLocked(true) }
+    @objc private func screenUnlocked() { mouse.setScreenLocked(false) }
 
     /// Hands the scroll thread a snapshot of everything it needs; it starts/stops itself to match.
     private func pushScrollSettings() {
@@ -92,6 +89,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+        // Delivered immediately: by default these are held back while an app isn't active, and we never are.
+        let distributed = DistributedNotificationCenter.default()
+        distributed.addObserver(self, selector: #selector(screenLocked), name: Notification.Name("com.apple.screenIsLocked"),
+                                object: nil, suspensionBehavior: .deliverImmediately)
+        distributed.addObserver(self, selector: #selector(screenUnlocked), name: Notification.Name("com.apple.screenIsUnlocked"),
+                                object: nil, suspensionBehavior: .deliverImmediately)
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.healthCheck() }
         }
@@ -269,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(loginItem())
         menu.addItem(item("Edit config file…") { NSWorkspace.shared.open(ConfigStore.url) })
         menu.addItem(item("Reload config file") { [weak self] in
-            self?.store.reload(); Task { await self?.mouse.applyAll() }
+            self?.store.reload(); self?.mouse.startConfigure()
         })
         menu.addItem(.separator())
         menu.addItem(item("Quit MX Options") { NSApp.terminate(nil) })
@@ -305,6 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func warnings() -> [NSMenuItem] {
         var out: [NSMenuItem] = []
         if let e = store.loadError { out.append(info("⚠︎ " + e)) }
+        if let e = store.saveError { out.append(info("⚠︎ " + e)) }
         if let p = mouse.applyProblem { out.append(info("⚠︎ " + p)) }
         if let e = loginError { out.append(info("⚠︎ Open at login: " + e)) }
         if Self.optionsPlusRunning() {

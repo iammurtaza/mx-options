@@ -114,6 +114,7 @@ final class ScrollWorker: @unchecked Sendable {
     private var remainingX = 0.0, carryX = 0.0
     private var subLine = 0.0            // fractional wheel lines not yet turned into a notch
     private var subLineLast = -Double.infinity
+    private var subLinePid: pid_t = 0    // the app those lines were meant for
     private var lastNotch = -Double.infinity
     private var lastSign = 0
     private var lastPid: pid_t = 0
@@ -247,8 +248,9 @@ final class ScrollWorker: @unchecked Sendable {
         let now = Self.now
         if lines == 0 {  // sub-line event: accumulate fractional lines until a whole line builds up
             let frac = e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
-            if now - subLineLast > 1 || (frac > 0) != (subLine > 0) { subLine = 0 }  // stale or reversed
+            if now - subLineLast > 1 || pid != subLinePid || (frac > 0) != (subLine > 0) { subLine = 0 }  // stale, other app or reversed
             subLineLast = now
+            subLinePid = pid
             subLine += frac
             guard abs(subLine) >= 1 else { return abs(subLine) > 0 ? nil : pass }
             lines = subLine > 0 ? 1 : -1
@@ -262,14 +264,15 @@ final class ScrollWorker: @unchecked Sendable {
             return nil
         }
         suppressedBounce = false
+        let newApp = pid != lastPid
         lastSign = sign
         lastPid = pid
         lastNotchSpot = e.location
 
         let gap = now - lastNotch
         lastNotch = now
-        // Rapid notches (a quick flick, or the wheel in free-spin) build up speed; a pause resets it.
-        if gap < 0.07 { streak = min(streak * 1.25, 6) } else if gap > 0.2 { streak = 1 }
+        // Rapid notches (a quick flick, or the wheel in free-spin) build up speed; a pause or another app resets it.
+        if newApp || gap > 0.2 { streak = 1 } else if gap < 0.07 { streak = min(streak * 1.25, 6) }
         if remainingY != 0 && (remainingY > 0) != (sign > 0) { remainingY = 0; carryY = 0; streak = 1 }  // reversed: stop
         let accel = s.acceleration ? streak : 1
         let px = Double(sign) * Double(min(abs(lines), 3)) * Self.pixelsPerNotch * Self.speed(s) * accel

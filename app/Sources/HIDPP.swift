@@ -32,22 +32,29 @@ final class HIDPPDevice {
     /// Called when a request finally gets no answer (after its retry).
     var onTimeout: (() -> Void)?
 
-    // Health counters: requests that got no answer in a row, and totals the caller can compare
+    // Health counters: requests that got no answer in a row, and a total the caller can compare
     // before/after a batch (a rejected setting is permanent; timeouts and a mouse that stays busy
     // are transient and counted in `timeouts`).
     private(set) var consecutiveTimeouts = 0
     private(set) var timeouts = 0
-    private(set) var rejections = 0
     /// Set when quitting (beginShutdown): no retries, and every request except an urgent one fails at
     /// once, so restoring the buttons gets the remaining time.
     private(set) var noRetries = false
     private var shuttingDown = false
+    /// Set while the screen is locked (macOS refuses writes then): ordinary requests, including the one in
+    /// flight, end at once as `paused`. That says nothing about the link, so it counts as transient only.
+    var paused = false {
+        didSet {
+            consecutiveTimeouts = 0
+            if paused, let w = waiter, !w.urgent { finish(w.id, .paused) }
+        }
+    }
     /// Writes go out from here. IOHIDDeviceSetValue is synchronous (the WithCallback variant is too:
     /// IOHIDFamily ignores its callback and timeout), so a stalled BLE write must not block the main thread.
     /// One queue per device, so a write stuck on an old connection can't hold up a new one.
     private let writeQueue = DispatchQueue(label: "local.mx-options.hidpp-write", qos: .userInitiated)
 
-    fileprivate enum Reply { case ok([UInt8]), error(UInt8), timeout, closed }
+    fileprivate enum Reply { case ok([UInt8]), error(UInt8), timeout, paused, closed }
     private struct Waiter {
         let feat: UInt8, funcSw: UInt8, id: Int
         let urgent: Bool, replyTimeout: Double
@@ -138,7 +145,8 @@ final class HIDPPDevice {
         guard await call(0x00, 1, [0, 0, 0x5A]) != nil else { return false }
         var found: [UInt16: UInt8] = [:]
         for fid: UInt16 in [0x1000, 0x1004, 0x1B04, 0x1D4B, 0x2110, 0x2111, 0x2121, 0x2201] {
-            guard let r = await call(0x00, 0, [UInt8(fid >> 8), UInt8(fid & 0xFF)]), let i = r.first else { return false }
+            guard !Task.isCancelled,   // the caller has been replaced
+                  let r = await call(0x00, 0, [UInt8(fid >> 8), UInt8(fid & 0xFF)]), let i = r.first else { return false }
             if i != 0 { found[fid] = i }
         }
         featureIndex = found
@@ -173,7 +181,6 @@ final class HIDPPDevice {
                 try? await Task.sleep(nanoseconds: UInt64(busyRetries) * 100_000_000)
             case .error(let code):
                 consecutiveTimeouts = 0   // it answered, so the link is alive
-                rejections += 1
                 mxLog("HID++ feature \(feat) fn \(fn) rejected: \(Self.errorNames[code] ?? "error \(code)")")
                 return nil
             case .timeout where timeoutRetries < 1 && !invalidated && !noRetries:
@@ -181,6 +188,9 @@ final class HIDPPDevice {
             case .timeout:
                 consecutiveTimeouts += 1
                 onTimeout?()
+                timeouts += 1
+                return nil
+            case .paused:
                 timeouts += 1
                 return nil
             case .closed:
@@ -227,6 +237,7 @@ final class HIDPPDevice {
 
     private func send(_ feat: UInt8, _ fn: UInt8, _ params: [UInt8], timeout: Double, urgent: Bool) async -> Reply {
         if invalidated || (shuttingDown && !urgent) { return .closed }
+        if paused && !urgent { return .paused }
         let b = body(feat, fn, params)
         nextID += 1
         let id = nextID

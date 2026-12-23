@@ -78,11 +78,11 @@ enum Actions {
             // reach the focused app as a stray keystroke, so do nothing.
             let enabled = (entry["enabled"] as? Bool) ?? ((entry["enabled"] as? Int).map { $0 != 0 } ?? true)
             guard enabled, let value = entry["value"] as? [String: Any], let p = value["parameters"] as? [Int],
-                  p.count == 3, p[1] != 65535 else {
-                mxLog("desktop-switch shortcut \(id) is disabled in System Settings")
+                  p.count == 3, p[1] != 65535, let k = CGKeyCode(exactly: p[1]), let f = UInt64(exactly: p[2]) else {
+                mxLog("desktop-switch shortcut \(id) is disabled or unusable in System Settings")
                 return
             }
-            key = CGKeyCode(p[1]); flags = UInt64(p[2])
+            key = k; flags = f
         }
         postKey(key, flags: CGEventFlags(rawValue: flags))
     }

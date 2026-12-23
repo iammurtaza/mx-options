@@ -73,6 +73,10 @@ final class ConfigStore {
         .appendingPathComponent("Library/Application Support/MX Options/config.json")
     private(set) var config = Config()
     private(set) var loadError: String?
+    private(set) var saveError: String?
+    /// The file's contents as we last loaded or wrote them; anything else on disk is an edit of yours that
+    /// isn't in `config` (broken, or not reloaded yet).
+    private var synced: Data?
     /// Called after every change (menu or reload), so running parts can pick up new values.
     var onChange: () -> Void = {}
 
@@ -81,9 +85,13 @@ final class ConfigStore {
     func reload() {
         loadError = nil
         guard FileManager.default.fileExists(atPath: Self.url.path) else { save(); return }  // first run: write defaults
-        guard let data = try? Data(contentsOf: Self.url) else { loadError = "can't read config.json"; return }
-        do { config = try JSONDecoder().decode(Config.self, from: data); save() }  // save() adds any new keys
-        catch { loadError = "config.json has an error; using last good settings" }
+        let using = synced == nil ? "default" : "last good"
+        guard let data = try? Data(contentsOf: Self.url) else { loadError = "Can't read config.json; using \(using) settings"; return }
+        do {
+            config = try JSONDecoder().decode(Config.self, from: data)
+            synced = data
+            save()   // adds any new keys
+        } catch { loadError = "config.json has an error; using \(using) settings" }
         onChange()
     }
 
@@ -96,7 +104,36 @@ final class ConfigStore {
     private func save() {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? FileManager.default.createDirectory(at: Self.url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? enc.encode(config).write(to: Self.url, options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: Self.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try enc.encode(config)
+            let kept = try keepUnloadedEdits()
+            do { try data.write(to: Self.url, options: .atomic) } catch {
+                if let kept { try? FileManager.default.moveItem(at: kept, to: Self.url) }   // put it back
+                throw error
+            }
+            if let kept {
+                loadError = "Your edited config.json wasn't loaded; it was kept as \(kept.lastPathComponent)"
+                mxLog("kept an edited config.json as \(kept.lastPathComponent)")
+            }
+            synced = data
+            saveError = nil
+        } catch {
+            saveError = "Can't save settings: \(error.localizedDescription)"
+            mxLog("saving config.json failed: \(error)")
+        }
+    }
+
+    /// Moves a config.json that holds edits we haven't loaded out of the way instead of overwriting it, and
+    /// returns where it went. If that fails, nothing is written.
+    private func keepUnloadedEdits() throws -> URL? {
+        guard FileManager.default.fileExists(atPath: Self.url.path), (try? Data(contentsOf: Self.url)) != synced || synced == nil
+        else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd-HHmmss"
+        let kept = Self.url.deletingLastPathComponent().appendingPathComponent("config.edited-\(f.string(from: Date())).json")
+        try FileManager.default.moveItem(at: Self.url, to: kept)
+        return kept
     }
 }
