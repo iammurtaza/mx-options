@@ -1,7 +1,8 @@
 # MX Options
 
-A small native macOS menu bar app that replaces Logitech Options+ for an **MX Master 2S over Bluetooth LE**.
-One process, ~25 MB, no updater, no telemetry. Swift + AppKit + IOKit, ~1,500 lines, no dependencies.
+A small native macOS menu bar app that replaces Logitech Options+ for an **MX Master 2S** and an
+**M720 Triathlon**, over Bluetooth LE or a Unifying receiver (one of each at a time).
+One process, ~25 MB, no updater, no telemetry. Swift + AppKit + IOKit, ~2,500 lines, no dependencies.
 
 ## What it does
 - **Buttons** (HID++ 2.0 `0x1B04` diversion): back/forward → swipe back/forward; gesture button →
@@ -14,6 +15,12 @@ One process, ~25 MB, no updater, no telemetry. Swift + AppKit + IOKit, ~1,500 li
 - **Battery** in the menu bar plus low-battery notifications.
 - Restores the mouse's native buttons on quit; recovers after sleep/wake, reconnects and permission changes.
 
+## Differences between the mice
+- The M720 has no adjustable DPI or SmartShift: it gets a pointer-speed multiplier (`0x2205`) instead.
+- Tilting its wheel is treated like the 2S's thumb wheel. Units without `0x2121` have the wheel reversed in the scroll tap.
+- Behind a receiver, scroll events don't say which mouse sent them: any other mouse on the same receiver gets the
+  same scroll treatment while a supported one is on.
+
 ## Build & install
 ```sh
 cd app && ./build.sh --install     # → ~/Applications/MX Options.app
@@ -24,7 +31,8 @@ Settings live in `~/Library/Application Support/MX Options/config.json` (also ed
 Logs: `/usr/bin/log show --predicate 'subsystem == "local.mx-options.app"' --last 10m`
 
 ## Layout
-- `app/Sources/` — `HIDPP.swift` (transport), `Mouse.swift` (device, settings, buttons, gestures),
+- `app/Sources/` — `HIDPP.swift` (transport), `Receiver.swift` (Unifying), `Mice.swift` (finds mice, sleep/lock/quit),
+  `Mouse.swift` (one mouse: models, settings, buttons, gestures),
   `Scroll.swift` (event tap on its own thread: smooth scrolling + thumb wheel), `Actions.swift`, `App.swift` (menu),
   `Config.swift`, `Battery.swift`.
 - `probe/` — read-only HID++ probe and event recorder used to capture how Options+ behaved.

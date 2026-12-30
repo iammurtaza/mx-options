@@ -4,8 +4,9 @@
 //     every scroll as continuous events); the easing here is our own.
 //  2. Thumb wheel → swipe between pages (or smooth horizontal scrolling), per app if configured.
 //     The 2S has no HID++ thumb-wheel feature (0x2150), so the thumb wheel arrives as plain
-//     horizontal line scrolling, which we swallow and turn into swipes.
-// Only notched events from the MX Master itself are touched: other mice, trackpads and Magic Mouse
+//     horizontal line scrolling, which we swallow and turn into swipes. So does tilting the M720's wheel.
+//  3. Reversing the wheel of a mouse that can't do it itself (some M720s).
+// Only notched events from our mice are touched: other mice, trackpads and Magic Mouse
 // pass straight through, and so do scrolls with ⌘/⌃/⌥/⇧ held (zoom, horizontal scroll, etc.).
 //
 // The tap and the glide timer live on their own thread (as in lazy-mouse ScrollFilter.swift and MXControl
@@ -26,12 +27,18 @@ final class ScrollEngine {
         var thumbWheel = "swipePages"
         var thumbWheelApps: [String: String] = [:]
         var thumbWheelReversed = false
-        var deviceID: UInt64 = 0          // IORegistry id of the connected MX Master; 0 = not connected
+        var devices: [UInt64: Device] = [:]   // connected mice by IORegistry id
         var frameInterval = 1.0 / 60
 
-        /// Run only while the mouse is connected and something needs the tap.
+        struct Device: Equatable {
+            var reverseWheel = false      // reverse the main wheel here (this mouse can't do it itself)
+            var tilts = false             // horizontal events come from tilting the wheel, not from a thumb wheel
+        }
+
+        /// Run only while a mouse is connected and something needs the tap.
         var wanted: Bool {
-            deviceID != 0 && (smoothScrolling || thumbWheel == "swipePages" || thumbWheelApps.values.contains("swipePages"))
+            !devices.isEmpty && (smoothScrolling || thumbWheel == "swipePages" || thumbWheelApps.values.contains("swipePages")
+                                 || devices.values.contains { $0.reverseWheel })
         }
     }
 
@@ -92,11 +99,11 @@ final class ScrollWorker: @unchecked Sendable {
     private var reEnables: [TimeInterval] = []
 
     // Device attribution: scroll events carry the IORegistry id of the service that sent them (field 87,
-    // see mac-mouse-fix Constants.h kMFCGEventFieldSenderID); the MX Master's event service sits below its
+    // see mac-mouse-fix Constants.h kMFCGEventFieldSenderID); a mouse's event service sits below its
     // IOHIDDevice in the registry.
     private static let senderField = CGEventField(rawValue: 87)!
-    private var senderCache: [UInt64: Bool] = [:]
-    private var senderCacheDevice: UInt64 = 0
+    private var senderCache: [UInt64: UInt64] = [:]   // sender → device id, 0 = not ours
+    private var senderCacheDevices = Set<UInt64>()
     private var bundleIDs: [pid_t: String] = [:]
 
     // Thumb wheel
@@ -104,6 +111,8 @@ final class ScrollWorker: @unchecked Sendable {
     private var thumbLast = -Double.infinity
     private var thumbCooldownUntil = -Double.infinity
     private var thumbPid: pid_t = -1
+    private var thumbDevice: UInt64 = 0
+    private var thumbSign = 0            // direction of the last swipe
 
     // Smooth scrolling
     static let pixelsPerNotch = 40.0     // × speed; about 4 lines of text at speed 1
@@ -214,7 +223,8 @@ final class ScrollWorker: @unchecked Sendable {
             return pass
         }
         let s = box.get()
-        guard fromOurMouse(e, s) else { return pass }
+        guard let (mouseID, mouse) = ourMouse(e, s) else { return pass }
+        if mouse.reverseWheel { Self.reverse(e) }   // first, so events passed on below are reversed too
 
         // Anything with a modifier held is left alone (Shift+wheel = horizontal scroll, ⌘/⌃+wheel = zoom),
         // and doesn't count towards a thumb-wheel swipe either.
@@ -231,12 +241,16 @@ final class ScrollWorker: @unchecked Sendable {
         let app = pid != 0 ? bundleID(pid) : ""
 
         if dx != 0 && dy == 0 {
-            // Thumb-wheel steps and cooldown belong to one swipe target: a horizontal event for any other
+            // Thumb-wheel steps and cooldown belong to one mouse and one swipe target: a horizontal event for any other
             // app, or one this app scrolls instead of swiping, starts the count over.
             // Target unknown: no swipe (it could be any app), and the event is left exactly as it was.
             let swipe = (s.thumbWheelApps[app] ?? s.thumbWheel) == "swipePages"
-            if !swipe || pid == 0 || pid != thumbPid { resetThumb(); thumbPid = swipe ? pid : -1 }
-            if swipe { return pid != 0 ? thumbWheel(dx, s) : pass }
+            if !swipe || pid == 0 || pid != thumbPid || mouseID != thumbDevice {
+                resetThumb()
+                thumbPid = swipe ? pid : -1
+                thumbDevice = mouseID
+            }
+            if swipe { return pid != 0 ? thumbWheel(dx, mouse, s) : pass }
             guard s.smoothScrolling, pid != 0, !s.excludedApps.contains(app) else { return pass }
             let step = Double(min(abs(dx), 3)) * Self.pixelsPerThumbStep * Self.speed(s)
             glide(dx: dx > 0 ? step : -step, dy: 0, e, pid, s)
@@ -264,15 +278,15 @@ final class ScrollWorker: @unchecked Sendable {
             return nil
         }
         suppressedBounce = false
-        let newApp = pid != lastPid
         lastSign = sign
         lastPid = pid
         lastNotchSpot = e.location
 
         let gap = now - lastNotch
         lastNotch = now
-        // Rapid notches (a quick flick, or the wheel in free-spin) build up speed; a pause or another app resets it.
-        if newApp || gap > 0.2 { streak = 1 } else if gap < 0.07 { streak = min(streak * 1.25, 6) }
+        // Rapid notches (a quick flick, or the wheel in free-spin) build up speed; a pause, another app or another spot
+        // (e.g. the next pane) resets it.
+        streak = Self.nextStreak(streak, gap: gap, sameTarget: sameTarget)
         if remainingY != 0 && (remainingY > 0) != (sign > 0) { remainingY = 0; carryY = 0; streak = 1 }  // reversed: stop
         let accel = s.acceleration ? streak : 1
         let px = Double(sign) * Double(min(abs(lines), 3)) * Self.pixelsPerNotch * Self.speed(s) * accel
@@ -280,38 +294,60 @@ final class ScrollWorker: @unchecked Sendable {
         return nil
     }
 
+    static func nextStreak(_ streak: Double, gap: TimeInterval, sameTarget: Bool) -> Double {
+        if !sameTarget || gap > 0.2 { return 1 }
+        return gap < 0.07 ? min(streak * 1.25, 6) : streak
+    }
+
     private static func speed(_ s: ScrollEngine.Settings) -> Double { min(max(s.speed.isFinite ? s.speed : 1, 0.1), 10) }
 
     // MARK: Which device sent it
 
-    private func fromOurMouse(_ e: CGEvent, _ s: ScrollEngine.Settings) -> Bool {
+    private func ourMouse(_ e: CGEvent, _ s: ScrollEngine.Settings) -> (UInt64, ScrollEngine.Settings.Device)? {
         let sender = UInt64(bitPattern: e.getIntegerValueField(Self.senderField))
-        // No sender: posted by another app (it has a source pid) → not ours; otherwise we can't tell → treat as ours.
-        if sender == 0 { return e.getIntegerValueField(.eventSourceUnixProcessID) == 0 }
-        if senderCacheDevice != s.deviceID { senderCache.removeAll(); senderCacheDevice = s.deviceID }
-        if let known = senderCache[sender] { return known }
-        let ours = Self.service(sender, isBelow: s.deviceID)
+        // No sender: posted by another app (it has a source pid) → not ours; otherwise we can't tell →
+        // treat it as ours if there's only one mouse it could be.
+        if sender == 0 {
+            return e.getIntegerValueField(.eventSourceUnixProcessID) == 0 && s.devices.count == 1 ? s.devices.first.map { ($0.key, $0.value) } : nil
+        }
+        let ids = Set(s.devices.keys)
+        if senderCacheDevices != ids { senderCache.removeAll(); senderCacheDevices = ids }
+        if let known = senderCache[sender] { return s.devices[known].map { (known, $0) } }
+        let id = Self.device(of: sender, in: ids) ?? 0
         if senderCache.count > 64 { senderCache.removeAll() }
-        senderCache[sender] = ours
-        mxLog("scroll source 0x\(String(sender, radix: 16)) is \(ours ? "the MX Master" : "another device")")
-        return ours
+        senderCache[sender] = id
+        mxLog("scroll source 0x\(String(sender, radix: 16)) is \(id != 0 ? "one of our mice" : "another device")")
+        return s.devices[id].map { (id, $0) }
     }
 
-    private static func service(_ id: UInt64, isBelow target: UInt64) -> Bool {
-        guard target != 0 else { return false }
+    /// The device in `targets` that the event service `id` sits below, if any.
+    private static func device(of id: UInt64, in targets: Set<UInt64>) -> UInt64? {
+        guard !targets.isEmpty else { return nil }
         var entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(id))
-        guard entry != 0 else { return false }
+        guard entry != 0 else { return nil }
         defer { IOObjectRelease(entry) }
-        for _ in 0..<8 {
+        for _ in 0..<12 {   // a receiver's pointer sits a few levels further down
             var entryID: UInt64 = 0
             IORegistryEntryGetRegistryEntryID(entry, &entryID)
-            if entryID == target { return true }
+            if targets.contains(entryID) { return entryID }
             var parent: io_registry_entry_t = 0
-            guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS else { return false }
+            guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS else { return nil }
             IOObjectRelease(entry)
             entry = parent
         }
-        return false
+        return nil
+    }
+
+    /// Reverses the vertical wheel in place. Setting the line delta makes macOS recompute the other two,
+    /// so read all three first and write the line delta first.
+    static func reverse(_ e: CGEvent) {
+        let lines = e.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let fixed = e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let points = e.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        guard lines != 0 || fixed != 0 || points != 0 else { return }
+        e.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: -lines)
+        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -fixed)
+        e.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: -points)
     }
 
     private func bundleID(_ pid: pid_t) -> String {
@@ -324,18 +360,27 @@ final class ScrollWorker: @unchecked Sendable {
 
     // MARK: Thumb wheel
 
+    /// The other way than the last swipe can't be the same tilt still held down.
+    static func isNewTilt(_ tilts: Bool, _ dx: Int, lastSwipe: Int) -> Bool { tilts && lastSwipe != 0 && (dx > 0) != (lastSwipe > 0) }
+
     private func resetThumb() { thumbPid = -1; thumbAccumulated = 0; thumbCooldownUntil = -.infinity }
 
-    private func thumbWheel(_ dx: Int, _ s: ScrollEngine.Settings) -> Unmanaged<CGEvent>? {
+    private func thumbWheel(_ dx: Int, _ mouse: ScrollEngine.Settings.Device, _ s: ScrollEngine.Settings) -> Unmanaged<CGEvent>? {
         let now = Self.now
         if now - thumbLast > 0.35 { thumbAccumulated = 0 }
         thumbLast = now
-        if now < thumbCooldownUntil { return nil }
+        if Self.isNewTilt(mouse.tilts, dx, lastSwipe: thumbSign) { thumbCooldownUntil = -.infinity }
+        if now < thumbCooldownUntil {
+            // A tilt held down keeps repeating: one swipe per tilt, not one every cooldown.
+            if mouse.tilts { thumbCooldownUntil = max(thumbCooldownUntil, now + 0.35) }
+            return nil
+        }
         thumbAccumulated += dx
-        if abs(thumbAccumulated) >= 2 {
+        if abs(thumbAccumulated) >= (mouse.tilts ? 1 : 2) {
             // dx > 0 is "scroll left" (content moves right), like a two-finger swipe right = back.
             let back = (thumbAccumulated > 0) != s.thumbWheelReversed
             Actions.perform(back ? "swipeBack" : "swipeForward")
+            thumbSign = thumbAccumulated > 0 ? 1 : -1
             thumbAccumulated = 0
             thumbCooldownUntil = now + 0.6
         }

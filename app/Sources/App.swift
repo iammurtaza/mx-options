@@ -1,4 +1,4 @@
-// MX Options: a small menu bar replacement for Logi Options+ (MX Master 2S).
+// MX Options: a small menu bar replacement for Logi Options+ (MX Master 2S and M720 Triathlon, over Bluetooth or a Unifying receiver).
 import AppKit
 import ServiceManagement
 import IOKit.hid
@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private let store = ConfigStore()
-    private lazy var mouse = Mouse(store: store)
+    private lazy var mice = Mice(store: store)
     private let scroll = ScrollEngine()
     private lazy var batteryAlerts = BatteryAlerts(store: store)
     private var statusItem: NSStatusItem!
@@ -35,10 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         batteryAlerts.start()
         handleSIGTERM()
-        mouse.onChange = { [weak self] in self?.updateButton(); self?.pushScrollSettings() }
+        mice.onChange = { [weak self] in self?.updateButton(); self?.pushScrollSettings() }
         store.onChange = { [weak self] in self?.pushScrollSettings() }
-        mouse.setScreenLocked(Self.screenIsLocked())
-        mouse.start()
+        mice.setScreenLocked(Self.screenIsLocked())
+        mice.start()
         pushScrollSettings()
         updateButton()
         observeSystem()
@@ -50,8 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func healthCheck() {
-        mouse.setScreenLocked(Self.screenIsLocked())   // in case a lock/unlock notification was missed
-        mouse.reconcileDiverts()
+        mice.setScreenLocked(Self.screenIsLocked())   // in case a lock/unlock notification was missed
+        mice.reconcileDiverts()
         pushScrollSettings()
         scroll.checkHealth()
     }
@@ -62,8 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
     }
 
-    @objc private func screenLocked() { mouse.setScreenLocked(true) }
-    @objc private func screenUnlocked() { mouse.setScreenLocked(false) }
+    @objc private func screenLocked() { mice.setScreenLocked(true) }
+    @objc private func screenUnlocked() { mice.setScreenLocked(false) }
 
     /// Hands the scroll thread a snapshot of everything it needs; it starts/stops itself to match.
     private func pushScrollSettings() {
@@ -73,18 +73,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             smoothScrolling: c.smoothScrolling, speed: c.scrollSpeed, acceleration: c.scrollAcceleration,
             phases: c.smoothScrollPhases, excludedApps: Set(c.smoothScrollingExcludedApps),
             thumbWheel: c.thumbWheel, thumbWheelApps: c.thumbWheelApps, thumbWheelReversed: c.thumbWheelReversed,
-            deviceID: mouse.device?.serviceID ?? 0, frameInterval: 1.0 / Double(min(max(fps, 60), 120))))
+            devices: scrollDevices(), frameInterval: 1.0 / Double(min(max(fps, 60), 120))))
+    }
+
+    private func scrollDevices() -> [UInt64: ScrollEngine.Settings.Device] {
+        var out: [UInt64: ScrollEngine.Settings.Device] = [:]
+        for m in mice.mice {
+            guard let id = m.device?.serviceID, id != 0 else { continue }
+            // Mice behind one receiver share an id, so also one treatment.
+            out[id] = .init(reverseWheel: store.config.wheelReversed && mice.reversesInTap(m),
+                            tilts: !m.model.hasThumbWheel || out[id]?.tilts == true)
+        }
+        return out
     }
 
     private func observeSystem() {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.mouse.systemWillSleep() }
+            MainActor.assumeIsolated { self?.mice.systemWillSleep() }
         }
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.mouse.systemDidWake()
+                    self?.mice.systemDidWake()
                     self?.healthCheck()
                 }
             }
@@ -108,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var replied = false
         let reply = { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }
         Task { @MainActor in
-            await self.mouse.shutdown()
+            await self.mice.shutdown()
             reply()
         }
         Task { @MainActor in  // never hang on quit: give up after 4 s
@@ -131,50 +142,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateButton() {
-        guard let b = mouse.battery else { statusItem.button?.title = ""; return }
-        // Just the mouse icon normally; the level appears next to it only once it's low (≤ 20%).
-        // The menu always shows the exact level.
-        if b.level <= 20 {
-            let text = " \(b.level)%" + (b.charging ? "⚡︎" : "")
-            let low = !b.charging && b.level <= 10
-            statusItem.button?.attributedTitle = NSAttributedString(
-                string: text, attributes: low ? [.foregroundColor: NSColor.systemRed] : [:])
-        } else {
-            statusItem.button?.title = ""
+        for m in mice.mice {
+            guard let b = m.battery else { continue }
+            batteryAlerts.update(m.batteryID, level: b.level, charging: b.charging, deviceName: m.device?.name ?? "Mouse",
+                                 rechargeable: m.model.rechargeable)
         }
-        batteryAlerts.update(level: b.level, charging: b.charging, deviceName: mouse.device?.name ?? "Mouse")
+        // Just the mouse icon normally; the level (the lowest, with two mice) appears next to it only once
+        // it's low (≤ 20%). The menu always shows the exact levels.
+        guard let b = mice.mice.compactMap(\.battery).min(by: { $0.level < $1.level }), b.level <= 20 else {
+            statusItem.button?.title = ""
+            return
+        }
+        let text = " \(b.level)%" + (b.charging ? "⚡︎" : "")
+        let low = !b.charging && b.level <= 10
+        statusItem.button?.attributedTitle = NSAttributedString(
+            string: text, attributes: low ? [.foregroundColor: NSColor.systemRed] : [:])
     }
 
     // MARK: Menu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        Task { await mouse.refresh() }
+        mice.refresh()
         healthCheck()   // e.g. Accessibility was just granted
         menu.removeAllItems()
         let c = store.config
 
-        menu.addItem(info(mouse.status))
-        if let b = mouse.battery {
-            menu.addItem(info("Battery \(b.level)%" + (b.charging ? " (charging)" : "")))
+        // Settings that only one of the mice has are shown while it's connected (the 2S's also when neither is).
+        let models = mice.mice.map(\.model)
+        let m720 = models.contains(.m720), master = models.contains(.master2S) || models.isEmpty
+
+        if mice.mice.isEmpty { menu.addItem(info(mice.status)) }
+        for m in mice.mice {
+            menu.addItem(info(m.status))
+            if let b = m.battery { menu.addItem(info("Battery \(b.level)%" + (b.charging ? " (charging)" : ""))) }
         }
         for warning in warnings() { menu.addItem(warning) }
         menu.addItem(.separator())
 
         // Pointer speed
-        var dpis = [400, 800, 1000, 1200, 1500, 1750, 2000, 2500, 3000, 4000].filter { mouse.dpiRange.contains($0) }
-        if !dpis.contains(c.dpi) { dpis = (dpis + [c.dpi]).sorted() }
-        menu.addItem(submenu("Pointer speed: \(c.dpi) DPI", dpis.map { dpi in
-            item("\(dpi) DPI", checked: dpi == c.dpi) { [weak self] in
-                self?.store.update { $0.dpi = dpi }; Task { await self?.mouse.applyDPI() }
-            }
-        }))
+        if master {
+            let range = mice.mice.first { $0.model == .master2S }?.dpiRange ?? 200...4000
+            var dpis = [400, 800, 1000, 1200, 1500, 1750, 2000, 2500, 3000, 4000].filter { range.contains($0) }
+            if !dpis.contains(c.dpi) { dpis = (dpis + [c.dpi]).sorted() }
+            menu.addItem(submenu((m720 ? "MX Master pointer speed" : "Pointer speed") + ": \(c.dpi) DPI", dpis.map { dpi in
+                item("\(dpi) DPI", checked: dpi == c.dpi) { [weak self] in
+                    self?.store.update { $0.dpi = dpi }; self?.mice.apply { await $0.applyDPI() }
+                }
+            }))
+        }
+        if m720 {
+            var speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+            if !speeds.contains(c.m720PointerSpeed) { speeds = (speeds + [c.m720PointerSpeed]).sorted() }
+            func label(_ v: Double) -> String { "×" + v.formatted(.number.precision(.fractionLength(0...2))) }
+            menu.addItem(submenu((master ? "M720 pointer speed" : "Pointer speed") + ": \(label(c.m720PointerSpeed))", speeds.map { v in
+                item(label(v), checked: v == c.m720PointerSpeed) { [weak self] in
+                    self?.store.update { $0.m720PointerSpeed = v }; self?.mice.apply { await $0.applyPointerSpeed() }
+                }
+            }))
+        }
 
         // Scroll wheel
         let modes = [("SmartShift (switches to free-spin when flicked)", "smartShift"),
                      ("Always ratchet", "ratchet"), ("Always free-spin", "freeSpin")]
         var wheelItems: [NSMenuItem] = [
-            item("Reverse scroll direction (this mouse only)", checked: c.wheelReversed) { [weak self] in
-                self?.store.update { $0.wheelReversed.toggle() }; Task { await self?.mouse.applyInvert() }
+            item("Reverse scroll direction (not the trackpad)", checked: c.wheelReversed) { [weak self] in
+                self?.store.update { $0.wheelReversed.toggle() }; self?.mice.apply { await $0.applyInvert() }
             },
             .separator(),
         ]
@@ -209,25 +241,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             wheelItems.append(info("  Speed: System Settings › Mouse › Scrolling speed"))
         }
-        wheelItems.append(.separator())
-        wheelItems += modes.map { label, id in
-            item(label, checked: c.wheelMode == id) { [weak self] in
-                self?.store.update { $0.wheelMode = id }; Task { await self?.mouse.applyWheelMode() }
+        if master {
+            wheelItems.append(.separator())
+            wheelItems += modes.map { label, id in
+                item(label, checked: c.wheelMode == id) { [weak self] in
+                    self?.store.update { $0.wheelMode = id }; self?.mice.apply { await $0.applyWheelMode() }
+                }
             }
+            wheelItems.append(.separator())
+            wheelItems.append(info("SmartShift sensitivity"))
+            let thresholds = [(5, "switches very easily"), (8, ""), (11, "your Options+ setting"), (16, "Logitech default"),
+                              (24, ""), (32, "needs a hard flick")]
+            for (t, note) in thresholds {
+                wheelItems.append(item("  Threshold \(t)" + (note.isEmpty ? "" : " — \(note)"), checked: c.smartShiftThreshold == t) {
+                    [weak self] in
+                    self?.store.update { $0.smartShiftThreshold = t; $0.wheelMode = "smartShift" }
+                    self?.mice.apply { await $0.applyWheelMode() }
+                })
+            }
+            wheelItems.append(.separator())
+            wheelItems.append(info("The button behind the wheel toggles ratchet/free-spin"))
         }
-        wheelItems.append(.separator())
-        wheelItems.append(info("SmartShift sensitivity"))
-        let thresholds = [(5, "switches very easily"), (8, ""), (11, "your Options+ setting"), (16, "Logitech default"),
-                          (24, ""), (32, "needs a hard flick")]
-        for (t, note) in thresholds {
-            wheelItems.append(item("  Threshold \(t)" + (note.isEmpty ? "" : " — \(note)"), checked: c.smartShiftThreshold == t) {
-                [weak self] in
-                self?.store.update { $0.smartShiftThreshold = t; $0.wheelMode = "smartShift" }
-                Task { await self?.mouse.applyWheelMode() }
-            })
-        }
-        wheelItems.append(.separator())
-        wheelItems.append(info("The button behind the wheel toggles ratchet/free-spin"))
         menu.addItem(submenu("Scroll wheel", wheelItems))
 
         menu.addItem(.separator())
@@ -266,13 +300,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }))
         }
-        menu.addItem(submenu("Thumb wheel", thumbItems))
+        menu.addItem(submenu(!m720 ? "Thumb wheel" : master ? "Thumb wheel / wheel tilt" : "Wheel tilt", thumbItems))
 
         menu.addItem(.separator())
         menu.addItem(loginItem())
         menu.addItem(item("Edit config file…") { NSWorkspace.shared.open(ConfigStore.url) })
         menu.addItem(item("Reload config file") { [weak self] in
-            self?.store.reload(); self?.mouse.startConfigure()
+            self?.store.reload(); self?.mice.startConfigure()
         })
         menu.addItem(.separator())
         menu.addItem(item("Quit MX Options") { NSApp.terminate(nil) })
@@ -309,13 +343,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var out: [NSMenuItem] = []
         if let e = store.loadError { out.append(info("⚠︎ " + e)) }
         if let e = store.saveError { out.append(info("⚠︎ " + e)) }
-        if let p = mouse.applyProblem { out.append(info("⚠︎ " + p)) }
+        for p in mice.mice.compactMap(\.applyProblem) { out.append(info("⚠︎ " + p)) }
         if let e = loginError { out.append(info("⚠︎ Open at login: " + e)) }
         if Self.optionsPlusRunning() {
             out.append(info("⚠︎ Logi Options+ is running: buttons may conflict"))
         }
         if !AXIsProcessTrusted() {
-            out.append(item(mouse.buttonsHeldNative ? "⚠︎ Buttons are native until Accessibility is granted…"
+            out.append(item(mice.mice.contains(where: \.buttonsHeldNative) ? "⚠︎ Buttons are native until Accessibility is granted…"
                                                      : "⚠︎ Grant Accessibility (needed for actions)…") {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
             })
@@ -340,7 +374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             _ setter: @escaping (String) -> (inout Config) -> Void) -> NSMenuItem {
         var items = Actions.catalog.map { a in
             item(a.label, checked: a.id == current) { [weak self] in
-                self?.store.update(setter(a.id)); Task { await self?.mouse.applyDiverts() }
+                self?.store.update(setter(a.id)); self?.mice.apply { await $0.applyDiverts() }
             }
         }
         if !Actions.catalog.contains(where: { $0.id == current }) {

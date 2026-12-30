@@ -1,15 +1,15 @@
 // Low-battery notifications. The 2S reports battery in coarse steps (e.g. 100/50/20/5 %), so with the
 // default thresholds [20, 5] you get one heads-up at 20% and a final warning at 5%.
 // Alerts fire when the level drops past a threshold while discharging (not for the level seen at
-// launch, unless that is already at or below the lowest threshold).
+// launch, unless that is already at or below the lowest threshold), and when the mouse is unplugged
+// while still at or below one.
 import Foundation
 import UserNotifications
 
 @MainActor
 final class BatteryAlerts {
     private let store: ConfigStore
-    private var lastLevel: Int?
-    private var lastCharging = false
+    private var last: [String: (level: Int, charging: Bool)] = [:]   // by Mouse.batteryID
 
     init(store: ConfigStore) { self.store = store }
 
@@ -17,24 +17,23 @@ final class BatteryAlerts {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    func update(level: Int, charging: Bool, deviceName: String) {
-        defer { lastLevel = level; lastCharging = charging }
-        guard !charging, lastLevel != level || lastCharging else { return }
-        let thresholds = store.config.lowBatteryAlerts
-        let crossed: Int?
-        if let previous = lastLevel, !lastCharging {
-            crossed = thresholds.filter { level <= $0 && previous > $0 }.min()
-        } else if lastLevel == nil, let lowest = thresholds.min(), level <= lowest {
-            crossed = lowest
-        } else {
-            crossed = nil
-        }
-        guard crossed != nil else { return }
+    func update(_ id: String, level: Int, charging: Bool, deviceName: String, rechargeable: Bool) {
+        let previous = last[id]
+        last[id] = (level, charging)
+        guard Self.shouldAlert(level: level, charging: charging, previous: previous, thresholds: store.config.lowBatteryAlerts)
+        else { return }
         let content = UNMutableNotificationContent()
         content.title = "\(deviceName) battery low"
-        content.body = level <= 5 ? "\(level)% left. Charge it now." : "\(level)% left. Charge it soon."
+        content.body = "\(level)% left. " + (rechargeable ? "Charge it" : "Change the battery") + (level <= 5 ? " now." : " soon.")
         content.sound = .default
         UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: "mx-options-battery", content: content, trigger: nil))
+            UNNotificationRequest(identifier: "mx-options-battery-\(id)", content: content, trigger: nil))
+    }
+
+    nonisolated static func shouldAlert(level: Int, charging: Bool, previous: (level: Int, charging: Bool)?, thresholds: [Int]) -> Bool {
+        guard !charging else { return false }
+        guard let previous else { return thresholds.min().map { level <= $0 } ?? false }
+        if previous.charging { return thresholds.contains { level <= $0 } }   // unplugged too early
+        return thresholds.contains { level <= $0 && previous.level > $0 }
     }
 }

@@ -1,5 +1,5 @@
-// HID++ 2.0 over Bluetooth LE on macOS.
-// Channel facts (verified with probe/ on an MX Master 2S, macOS 27):
+// HID++ 2.0 on macOS, over Bluetooth LE or through a Unifying receiver (Receiver.swift).
+// Bluetooth channel facts (verified with probe/ on an MX Master 2S, macOS 27):
 //   vendor collection FF43:0202, long report 0x11 with a 19-byte body, device index 0xFF.
 //   Write the vendor output element (IOHIDDeviceSetValue family); IOHIDDeviceSetReport is
 //   unreliable on recent macOS (same finding as github.com/RRY/lazy-mouse, MIT).
@@ -19,8 +19,15 @@ final class HIDPPDevice {
     /// IORegistry entry id of the device. Scroll events carry the id of a service below it (field 87),
     /// which lets the scroll tap tell this mouse's events from any other pointing device's.
     let serviceID: UInt64
+    /// Stays the same across reconnects (for Bluetooth it's derived from the mouse's address).
+    let locationID: Int
+    /// 0xFF over Bluetooth, the slot number behind a receiver.
+    let index: UInt8
+    /// Behind a receiver a sleeping mouse is still "attached" but silent, so silence says nothing about the link.
+    let viaReceiver: Bool
+    private weak var receiver: Receiver?   // owns the input callback for all its mice
     private let output: IOHIDElement
-    private let sink: InputSink
+    private let sink: InputSink?           // Bluetooth only
     private let thread: HIDThread   // the thread of the manager that found this device
     private var invalidated = false
     private var waiter: Waiter?
@@ -54,7 +61,7 @@ final class HIDPPDevice {
     /// One queue per device, so a write stuck on an old connection can't hold up a new one.
     private let writeQueue = DispatchQueue(label: "local.mx-options.hidpp-write", qos: .userInitiated)
 
-    fileprivate enum Reply { case ok([UInt8]), error(UInt8), timeout, paused, closed }
+    fileprivate enum Reply { case ok([UInt8]), error(UInt8), timeout, unreachable, paused, closed }
     private struct Waiter {
         let feat: UInt8, funcSw: UInt8, id: Int
         let urgent: Bool, replyTimeout: Double
@@ -69,28 +76,60 @@ final class HIDPPDevice {
         6: "invalid feature index", 7: "invalid function", 8: "busy", 9: "unsupported",
     ]
 
-    /// What the HID thread found out about a matched device; nil unless it exposes the HID++ vendor collection.
+    /// What the HID thread found out about a matched device (mouse or receiver); nil unless it exposes the
+    /// HID++ vendor collection.
     struct Info: @unchecked Sendable {   // CF objects, used immutably
-        let ref: IOHIDDevice, output: IOHIDElement, productID: Int, name: String, serviceID: UInt64
+        let ref: IOHIDDevice, output: IOHIDElement
+        var productID: Int, name: String
+        let serviceID: UInt64, locationID: Int
         let thread: HIDThread
+        var shortOutput: IOHIDElement?     // set for a receiver itself (7-byte reports, id 0x10)
+        var index: UInt8 = 0xFF
+        weak var receiver: Receiver?       // set for a mouse behind a receiver
     }
 
     /// Runs on HIDThread (it reads device properties, which IOHIDFamily may guard with the device lock).
     nonisolated static func inspect(_ ref: IOHIDDevice, on thread: HIDThread) -> Info? {
         let pairs = (IOHIDDeviceGetProperty(ref, kIOHIDDeviceUsagePairsKey as CFString) as? [[String: Int]]) ?? []
-        guard pairs.contains(where: { ($0[kIOHIDDeviceUsagePageKey] ?? 0) == 0xFF43 }) else { return nil }
+        let productID = (IOHIDDeviceGetProperty(ref, kIOHIDProductIDKey as CFString) as? Int) ?? 0
+        let isReceiver = Receiver.productIDs.contains(productID)
+        guard pairs.contains(where: { ($0[kIOHIDDeviceUsagePageKey] ?? 0) == (isReceiver ? 0xFF00 : 0xFF43) }) else { return nil }
         let els = (IOHIDDeviceCopyMatchingElements(ref, nil, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement]) ?? []
-        guard let out = els.first(where: {
-            IOHIDElementGetUsagePage($0) >= 0xFF00 && IOHIDElementGetType($0) == kIOHIDElementTypeOutput
-                && IOHIDElementGetReportID($0) == 0x11 && IOHIDElementGetReportCount($0) == 19 && IOHIDElementGetReportSize($0) == 8
-        }) else { return nil }
-        var entryID: UInt64 = 0
-        IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(ref), &entryID)
-        return Info(ref: ref, output: out,
-                    productID: (IOHIDDeviceGetProperty(ref, kIOHIDProductIDKey as CFString) as? Int) ?? 0,
+        func output(_ reportID: UInt32, _ count: UInt32) -> IOHIDElement? {
+            els.first {
+                IOHIDElementGetUsagePage($0) >= 0xFF00 && IOHIDElementGetType($0) == kIOHIDElementTypeOutput
+                    && IOHIDElementGetReportID($0) == reportID && IOHIDElementGetReportCount($0) == count && IOHIDElementGetReportSize($0) == 8
+            }
+        }
+        guard let long = output(0x11, 19) else { return nil }
+        var short: IOHIDElement?
+        if isReceiver {
+            short = output(0x10, 6)
+            guard short != nil else { return nil }
+        }
+        return Info(ref: ref, output: long, productID: productID,
                     name: ((IOHIDDeviceGetProperty(ref, kIOHIDProductKey as CFString) as? String) ?? "Logitech mouse")
                         .trimmingCharacters(in: .whitespaces),
-                    serviceID: entryID, thread: thread)
+                    serviceID: scrollRoot(IOHIDDeviceGetService(ref), isReceiver),
+                    locationID: (IOHIDDeviceGetProperty(ref, kIOHIDLocationIDKey as CFString) as? Int) ?? 0, thread: thread, shortOutput: short)
+    }
+
+    /// The registry entry that this device's scroll events come from below: the device itself, or for a
+    /// receiver the USB device, because the pointer is on another interface than HID++.
+    nonisolated private static func scrollRoot(_ service: io_service_t, _ isReceiver: Bool) -> UInt64 {
+        var id: UInt64 = 0
+        guard isReceiver else { IORegistryEntryGetRegistryEntryID(service, &id); return id }
+        var entry = service
+        IOObjectRetain(entry)
+        defer { IOObjectRelease(entry) }
+        for _ in 0..<8 {
+            if IOObjectConformsTo(entry, "IOUSBHostDevice") != 0 { IORegistryEntryGetRegistryEntryID(entry, &id); return id }
+            var parent: io_registry_entry_t = 0
+            guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS else { break }
+            IOObjectRelease(entry)
+            entry = parent
+        }
+        return 0   // not found: scrolling is left alone, buttons still work
     }
 
     init(_ info: Info) {
@@ -99,24 +138,16 @@ final class HIDPPDevice {
         productID = info.productID
         name = info.name
         serviceID = info.serviceID
+        locationID = info.locationID
         thread = info.thread
-        let sink = InputSink()
-        self.sink = sink
-        sink.device = self
-        // The sink and its buffer are never freed (a few dozen bytes per connection): IOKit keeps the buffer
-        // installed after the callback is unregistered and copies reports into it before checking for a
-        // callback (IOHIDDeviceClass), possibly late, after waiting for the device lock.
-        let ref = ref
-        thread.async {
-            let ctx = Unmanaged.passRetained(sink).toOpaque()
-            IOHIDDeviceRegisterInputReportCallback(ref, sink.buffer, InputSink.size, { ctx, _, _, _, reportID, report, length in
-                // Pointer/keyboard reports share this callback; drop them before any copying or thread hop.
-                guard reportID == 0x11, let ctx else { return }
-                let sink = Unmanaged<InputSink>.fromOpaque(ctx).takeUnretainedValue()
-                let bytes = Array(UnsafeBufferPointer(start: report, count: length))
-                onMain { sink.device?.handle(bytes) }
-            }, ctx)
-        }
+        index = info.index
+        receiver = info.receiver
+        viaReceiver = info.receiver != nil
+        sink = info.receiver == nil ? InputSink(reportIDs: [0x11]) : nil
+        if let receiver { receiver.add(self); return }
+        // Pointer/keyboard reports share this callback; only 0x11 is HID++.
+        sink?.onReport = { [weak self] in self?.handle($0) }
+        sink?.register(ref, on: thread)
     }
 
     /// Runs `block` on the main actor once the input callback is registered (writes go out on another
@@ -133,10 +164,8 @@ final class HIDPPDevice {
         guard !invalidated else { return }
         invalidated = true
         if let w = waiter { finish(w.id, .closed) }
-        let ref = ref, sink = sink
-        thread.async {
-            IOHIDDeviceRegisterInputReportCallback(ref, sink.buffer, InputSink.size, nil, Unmanaged.passUnretained(sink).toOpaque())
-        }
+        sink?.unregister(ref, on: thread)
+        receiver?.remove(self)
     }
 
     /// Ping, then look up the feature indexes we use. Fails (so the caller retries) if any lookup
@@ -144,7 +173,7 @@ final class HIDPPDevice {
     func discover() async -> Bool {
         guard await call(0x00, 1, [0, 0, 0x5A]) != nil else { return false }
         var found: [UInt16: UInt8] = [:]
-        for fid: UInt16 in [0x1000, 0x1004, 0x1B04, 0x1D4B, 0x2110, 0x2111, 0x2121, 0x2201] {
+        for fid: UInt16 in [0x1000, 0x1004, 0x1B04, 0x1D4B, 0x2110, 0x2111, 0x2121, 0x2201, 0x2205] {
             guard !Task.isCancelled,   // the caller has been replaced
                   let r = await call(0x00, 0, [UInt8(fid >> 8), UInt8(fid & 0xFF)]), let i = r.first else { return false }
             if i != 0 { found[fid] = i }
@@ -190,6 +219,10 @@ final class HIDPPDevice {
                 onTimeout?()
                 timeouts += 1
                 return nil
+            case .unreachable:   // asleep or out of the receiver's range: transient, and not a broken link
+                consecutiveTimeouts = 0
+                timeouts += 1
+                return nil
             case .paused:
                 timeouts += 1
                 return nil
@@ -230,7 +263,7 @@ final class HIDPPDevice {
     private func body(_ feat: UInt8, _ fn: UInt8, _ params: [UInt8]) -> [UInt8] {
         nextSwID = nextSwID % 15 + 1  // 1…15; 0 is reserved for notifications from the device
         var b = [UInt8](repeating: 0, count: 19)
-        b[0] = 0xFF; b[1] = feat; b[2] = (fn << 4) | nextSwID
+        b[0] = index; b[1] = feat; b[2] = (fn << 4) | nextSwID
         for (i, p) in params.prefix(16).enumerated() { b[3 + i] = p }
         return b
     }
@@ -297,11 +330,16 @@ final class HIDPPDevice {
         w.cont.resume(returning: reply)
     }
 
-    private func handle(_ raw: [UInt8]) {
+    func handle(_ raw: [UInt8]) {
         guard !invalidated else { return }
         var b = raw
         if b.count == 19 { b.insert(0x11, at: 0) }  // some paths deliver the body without its report id
-        guard b.count >= 7, b[0] == 0x11 else { return }
+        guard b.count >= 7 else { return }
+        if b[0] == 0x10 {   // from the receiver: it couldn't deliver the request
+            if b[2] == 0x8F, let w = waiter, w.feat == b[3], w.funcSw == b[4] { finish(w.id, .unreachable) }
+            return
+        }
+        guard b[0] == 0x11 else { return }
         if b[2] == 0xFF {  // error: FF <feat> <funcSw> <code>
             if let w = waiter, w.feat == b[3], w.funcSw == b[4] { finish(w.id, .error(b[5])) }
             return
@@ -326,10 +364,36 @@ private final class WriteContext: @unchecked Sendable {
     func cancel() { lock.lock(); cancelled = true; lock.unlock() }
 }
 
-/// Input-report context and buffer; deliberately never released (see HIDPPDevice.init).
-private final class InputSink: @unchecked Sendable {
-    static let size = 64
-    weak var device: HIDPPDevice?   // set once on the main actor before registration, read there only
-    let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
+/// Input-report callback, context and buffer. Never freed once registered (a few dozen bytes per
+/// connection): IOKit keeps the buffer installed after the callback is unregistered and copies reports
+/// into it before checking for a callback (IOHIDDeviceClass), possibly late, after waiting for the device lock.
+final class InputSink: @unchecked Sendable {
+    private static let size = 64
+    private let reportIDs: Set<UInt32>
+    /// Set on the main actor before registration, called there only.
+    var onReport: (@MainActor ([UInt8]) -> Void)?
+    private let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
+
+    init(reportIDs: Set<UInt32>) { self.reportIDs = reportIDs }
     deinit { buffer.deallocate() }
+
+    func register(_ ref: IOHIDDevice, on thread: HIDThread) {
+        thread.async { [self] in
+            let ctx = Unmanaged.passRetained(self).toOpaque()
+            IOHIDDeviceRegisterInputReportCallback(ref, buffer, Self.size, { ctx, _, _, _, reportID, report, length in
+                guard let ctx else { return }
+                let sink = Unmanaged<InputSink>.fromOpaque(ctx).takeUnretainedValue()
+                guard sink.reportIDs.contains(reportID) else { return }   // before any copying or thread hop
+                let bytes = Array(UnsafeBufferPointer(start: report, count: length))
+                onMain { sink.onReport?(bytes) }
+            }, ctx)
+        }
+    }
+
+    /// IOKit matches the registration by its context.
+    func unregister(_ ref: IOHIDDevice, on thread: HIDThread) {
+        thread.async { [self] in
+            IOHIDDeviceRegisterInputReportCallback(ref, buffer, Self.size, nil, Unmanaged.passUnretained(self).toOpaque())
+        }
+    }
 }

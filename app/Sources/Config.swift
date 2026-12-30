@@ -10,10 +10,11 @@ private let logger = Logger(subsystem: "local.mx-options.app", category: "app")
 func mxLog(_ message: String) { logger.notice("\(message, privacy: .public)") }
 
 struct Config: Codable, Equatable {
-    var dpi = 1750
+    var dpi = 1750                    // MX Master 2S
+    var m720PointerSpeed = 1.0        // M720: its DPI is fixed; this multiplies the pointer speed (0.18…2)
     var wheelMode = "smartShift"      // smartShift | ratchet | freeSpin
     var smartShiftThreshold = 11      // 1…254; higher = needs a faster flick to free-spin. Device default 16.
-    var wheelReversed = false         // invert the main wheel in the mouse firmware (trackpad unaffected)
+    var wheelReversed = false         // reverse the main wheel of these mice (trackpad unaffected)
     var smoothScrolling = true        // Options+ had smooth scrolling on ("isSmooth": true)
     var scrollSpeed = 1.0             // smooth-scrolling distance per notch, × 40 px
     var scrollAcceleration = true     // quick flicks / free-spin scroll further
@@ -32,7 +33,7 @@ struct Config: Codable, Equatable {
     var gestureLeft = "desktopLeft"
     var gestureRight = "desktopRight"
     var gestureThreshold = 250        // raw sensor counts the mouse must move while the gesture button is held
-    var thumbWheel = "swipePages"     // swipePages | scroll
+    var thumbWheel = "swipePages"     // swipePages | scroll; also the M720's wheel tilt
     var thumbWheelReversed = false
     var thumbWheelApps: [String: String] = [:]   // bundle id → swipePages | scroll, overriding thumbWheel
 
@@ -44,6 +45,7 @@ struct Config: Codable, Equatable {
         let d = Config()
         func get<T: Decodable>(_ k: CodingKeys, _ def: T) throws -> T { try c.decodeIfPresent(T.self, forKey: k) ?? def }
         dpi = try get(.dpi, d.dpi)
+        m720PointerSpeed = try get(.m720PointerSpeed, d.m720PointerSpeed)
         wheelMode = try get(.wheelMode, d.wheelMode)
         smartShiftThreshold = try get(.smartShiftThreshold, d.smartShiftThreshold)
         wheelReversed = try get(.wheelReversed, d.wheelReversed)

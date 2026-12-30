@@ -1,11 +1,38 @@
-// Finds the mouse, applies settings, diverts buttons and turns HID++ notifications into actions.
+// One connected mouse: applies its settings, diverts buttons and turns HID++ notifications into actions.
+// Mice.swift finds the mice and owns one of these per connection.
 import Foundation
 import IOKit.hid
 import ApplicationServices
 
-// MX Master 2S control ids (0x1B04), read from the device by probe/.
+// Control ids (0x1B04).
 enum CID {
-    static let back: UInt16 = 0x53, forward: UInt16 = 0x56, gesture: UInt16 = 0xC3, modeShift: UInt16 = 0xC4
+    static let back: UInt16 = 0x53, forward: UInt16 = 0x56
+    static let gesture2S: UInt16 = 0xC3, modeShift: UInt16 = 0xC4             // MX Master 2S, read by probe/
+    static let gestureM720: UInt16 = 0xD0, tiltLeft: UInt16 = 0x5B, tiltRight: UInt16 = 0x5D  // M720 (Solaar dump, Options+ slots)
+}
+
+/// What differs between the supported mice. Other Logitech devices are ignored, so they never receive
+/// settings or button diverts meant for these.
+struct MouseModel: Equatable {
+    let name: String
+    let productID: Int                // over Bluetooth LE
+    let wirelessID: Int               // behind a Unifying receiver
+    let gesture: UInt16
+    let native: [UInt16]              // controls we make sure are not diverted
+    let gestureScale: Double          // × gestureThreshold, which was tuned at the 2S's 1750 DPI
+    let hasDPI: Bool                  // 0x2201; otherwise only the 0x2205 speed multiplier
+    let hasThumbWheel: Bool           // otherwise the wheel tilts
+    let rechargeable: Bool
+
+    static let master2S = MouseModel(name: "MX Master 2S", productID: 0xB019, wirelessID: 0x4069, gesture: CID.gesture2S,
+                                     native: [CID.modeShift], gestureScale: 1, hasDPI: true, hasThumbWheel: true, rechargeable: true)
+    /// No 0x2201, 0x2110/0x2111 or 0x2150 (Solaar docs/devices, "M720 … B015" and "… 405E"): fixed 1000 DPI with a
+    /// speed multiplier, a mechanical ratchet/free-spin switch, and a wheel that tilts for horizontal scrolling.
+    /// Only one of those two units had 0x2121, so whether it can reverse its wheel is asked, not assumed.
+    static let m720 = MouseModel(name: "M720 Triathlon", productID: 0xB015, wirelessID: 0x405E, gesture: CID.gestureM720,
+                                 native: [CID.tiltLeft, CID.tiltRight], gestureScale: 1000.0 / 1750, hasDPI: false,
+                                 hasThumbWheel: false, rechargeable: false)
+    static let all = [master2S, m720]
 }
 
 /// Carries a CF object across to the main actor (CF objects are thread-safe to retain and compare).
@@ -23,15 +50,13 @@ private enum Divert {
 
 @MainActor
 final class Mouse {
-    /// MX Master 2S over Bluetooth LE. Other Logitech devices (e.g. an M720 or M585) are ignored,
-    /// so they never receive settings or button diverts meant for the 2S.
-    static let supportedProductIDs: Set<Int> = [0xB019]
-
+    let model: MouseModel
     let store: ConfigStore
-    var onChange: () -> Void = {}
+    private unowned let owner: Mice   // the app's one Mice outlives every mouse
 
+    /// nil once this connection is over; a reconnect gets a new Mouse.
     private(set) var device: HIDPPDevice?
-    private(set) var status = "Looking for mouse…" { didSet { if status != oldValue { mxLog("status: \(status)") } } }
+    private(set) var status: String { didSet { if status != oldValue { mxLog("status: \(status)") } } }
     private(set) var battery: (level: Int, charging: Bool)?
     private(set) var dpiRange: ClosedRange<Int> = 200...4000
     /// Set when the mouse didn't take a change made from the menu; shown as a warning.
@@ -41,15 +66,13 @@ final class Mouse {
 
     private var pressed = Set<UInt16>()
     private var gesture = GestureState()
-    private var batteryTimer: Timer?
-    private var closing = false
-    private var screenLocked = false
+    private var closing: Bool { owner.closing }
+    private var screenLocked: Bool { owner.screenLocked }
     private var configureTask: Task<Void, Never>?
     private var needsConfigure = false   // the mouse may not have all our settings yet
     /// Accessibility state the button setup on the mouse was last confirmed for; nil = unknown.
     private var divertsConfirmedFor: Bool?
     private var divertUpdateRunning = false
-    private var lastRecovery = -Double.infinity
     private weak var probing: HIDPPDevice?   // the device a probe loop is running for
 
     private struct GestureState {
@@ -58,168 +81,50 @@ final class Mouse {
         var lastHorizontal = -Double.infinity
     }
 
-    init(store: ConfigStore) { self.store = store }
-
-    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }  // monotonic
-
-    func start() {
-        openManager()
-        batteryTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                // Don't wake an idle mouse just to poll; it reports battery changes itself.
-                let anyInput = CGEventType(rawValue: ~0)!
-                guard CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput) < 900 else { return }
-                Task { await self?.refresh() }
-            }
-        }
-    }
-
-    /// A HID manager, its own HID thread, and the context its callbacks carry; created, used and closed
-    /// only on that thread.
-    private final class ManagerHandle: @unchecked Sendable {
-        let manager: IOHIDManager
-        let thread: HIDThread
-        let generation: Int
-        unowned let mouse: Mouse   // the app's one Mouse outlives every manager
-        init(_ m: IOHIDManager, _ thread: HIDThread, _ generation: Int, _ mouse: Mouse) {
-            manager = m; self.thread = thread; self.generation = generation; self.mouse = mouse
-        }
-    }
-    private var manager: ManagerHandle?
-    private var managerGeneration = 0
-
-    /// HID thread: a HID manager with matching and callbacks, not yet opened or scheduled. Closing a
-    /// manager drops all of that, so every (re)open starts from a fresh one. Callbacks inspect the device
-    /// here and hand the result to the main actor, tagged with the manager's generation so a replaced
-    /// manager's are dropped.
-    nonisolated private static func makeManager(_ thread: HIDThread, _ generation: Int, _ mouse: Mouse) -> ManagerHandle {
-        let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(m, [kIOHIDVendorIDKey: kLogitechVID, kIOHIDProductIDKey: 0xB019] as CFDictionary)
-        let h = ManagerHandle(m, thread, generation, mouse)
-        let ctx = Unmanaged.passUnretained(h).toOpaque()   // h lives until closeManager, after the last callback
-        IOHIDManagerRegisterDeviceMatchingCallback(m, { ctx, _, _, dev in
-            let h = Unmanaged<ManagerHandle>.fromOpaque(ctx!).takeUnretainedValue()
-            guard let info = HIDPPDevice.inspect(dev, on: h.thread) else { return }
-            let mouse = h.mouse, gen = h.generation
-            onMain { mouse.attach(info, generation: gen) }
-        }, ctx)
-        IOHIDManagerRegisterDeviceRemovalCallback(m, { ctx, _, _, dev in
-            let h = Unmanaged<ManagerHandle>.fromOpaque(ctx!).takeUnretainedValue()
-            let mouse = h.mouse, gen = h.generation, ref = UncheckedRef(dev)
-            onMain { mouse.detach(ref.value, generation: gen) }
-        }, ctx)
-        return h
-    }
-
-    /// The manager's thread: closes it (no callback runs afterwards: same thread, unscheduled first), then
-    /// ends the thread. If the thread is stuck on a stalled device, it stays stuck alone.
-    nonisolated private static func retire(_ h: ManagerHandle, scheduled: Bool) {
-        h.thread.async {
-            if scheduled { IOHIDManagerUnscheduleFromRunLoop(h.manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue) }
-            IOHIDManagerClose(h.manager, IOOptionBits(kIOHIDOptionsTypeNone))
-        }
-        h.thread.retire()
-    }
-
-    /// HID thread: the devices the manager has now.
-    nonisolated private static func inspectAll(_ h: ManagerHandle) -> [HIDPPDevice.Info] {
-        ((IOHIDManagerCopyDevices(h.manager) as? Set<IOHIDDevice>) ?? []).compactMap { HIDPPDevice.inspect($0, on: h.thread) }
-    }
-
-    /// Opens a fresh HID manager on a fresh HID thread (retiring any old one); if Input Monitoring isn't
-    /// granted yet, keeps checking and connects by itself once it is (no relaunch needed). The IOHID work
-    /// happens on the HID thread; the outcome comes back here.
-    private func openManager() {
-        if let d = device { d.invalidate(); device = nil; resetInputState() }   // it belonged to the old manager
-        if let old = manager { Self.retire(old, scheduled: true) }
-        manager = nil
-        managerGeneration += 1
-        let gen = managerGeneration
-        let thread = HIDThread()
-        thread.async { [self] in
-            // Permission first, and schedule only after a successful open: a manager scheduled and then
-            // unscheduled before its first enumeration ran is never freed (IOHIDManager.c).
-            guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else {
-                thread.retire()
-                onMain { self.managerOpened(nil, gen, kIOReturnNotPermitted, []) }
-                return
-            }
-            let h = Self.makeManager(thread, gen, self)
-            let r = IOHIDManagerOpen(h.manager, IOOptionBits(kIOHIDOptionsTypeNone))
-            guard r == kIOReturnSuccess else {
-                Self.retire(h, scheduled: false)
-                onMain { self.managerOpened(nil, gen, r, []) }
-                return
-            }
-            IOHIDManagerScheduleWithRunLoop(h.manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
-            let found = Self.inspectAll(h)
-            onMain { self.managerOpened(h, gen, r, found) }
-        }
-    }
-
-    private func managerOpened(_ h: ManagerHandle?, _ gen: Int, _ r: IOReturn, _ found: [HIDPPDevice.Info]) {
-        guard gen == managerGeneration else {   // replaced meanwhile
-            if let h { Self.retire(h, scheduled: true) }
-            return
-        }
-        if let h { manager = h; attachFound(found); return }
-        status = r == kIOReturnNotPermitted ? "Needs Input Monitoring permission" : String(format: "Can't open HID (0x%08X)", r)
-        onChange()
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.managerGeneration == gen { self?.openManager() } }
-        }
-    }
-
-    /// Drops any half-attached device and attaches whatever is connected now.
-    private func rescan() {
-        if let d = device { d.invalidate(); device = nil }
-        guard let h = manager else { return }
-        let gen = managerGeneration
-        h.thread.async { [self] in
-            let found = Self.inspectAll(h)
-            onMain { if gen == self.managerGeneration { self.attachFound(found) } }
-        }
-    }
-
-    private func attachFound(_ found: [HIDPPDevice.Info]) {
-        for info in found { attach(info, generation: managerGeneration) }
-        if device == nil { status = "Mouse not found (is it on and paired?)" }
-        onChange()
-    }
-
-    private func attach(_ info: HIDPPDevice.Info, generation: Int) {
-        guard generation == managerGeneration, !closing, device == nil,
-              Self.supportedProductIDs.contains(info.productID) else { return }
+    init(_ info: HIDPPDevice.Info, model: MouseModel, owner: Mice) {
+        self.model = model
+        self.owner = owner
+        store = owner.store
         let d = HIDPPDevice(info)
         device = d
-        d.paused = screenLocked
-        divertsConfirmedFor = nil
         status = "Connecting to \(d.name)…"
+        mxLog("status: \(status)")   // didSet doesn't run in init
+        d.paused = owner.screenLocked
         d.onNotification = { [weak self] f, e, p in self?.notification(f, e, p) }
-        onChange()
         d.onTimeout = { [weak self, weak d] in if let self, let d { self.probeUntilAnswered(d) } }
         d.afterRegistration { [weak self] in
             if let self, self.device === d { self.startConfigure() }
         }
     }
 
-    private func detach(_ ref: IOHIDDevice, generation: Int) {
-        guard generation == managerGeneration, let d = device, d.ref === ref else { return }
-        d.invalidate()
+    /// The connection is over (or being replaced): nothing more is sent or acted on.
+    func close() {
+        configureTask?.cancel()
+        configureTask = nil
+        device?.invalidate()
         device = nil
         resetInputState()
-        battery = nil
-        applyProblem = nil
-        status = "Mouse disconnected"
-        onChange()
-        // A quick reconnect can show up before the old connection is removed, and attach() ignored it then.
-        guard let h = manager else { return }
-        let gone = UncheckedRef(ref)
-        h.thread.async { [self] in
-            let found = Self.inspectAll(h).filter { $0.ref !== gone.value }
-            onMain { for info in found { self.attach(info, generation: generation) } }
-        }
     }
+
+    /// The mouse has told us its features and can't reverse its wheel itself (0x2121).
+    var lacksWheelInvert: Bool {
+        guard let f = device?.featureIndex, !f.isEmpty else { return false }
+        return f[0x2121] == nil
+    }
+    private var invertedInFirmware: Bool?   // what the mouse last confirmed; nil = unknown
+
+    /// See Mice.reversesInTap: the answer can change when another mouse joins or leaves the receiver.
+    func reconcileInvert() {
+        guard let done = invertedInFirmware, !needsConfigure, !screenLocked, !closing,
+              done != (store.config.wheelReversed && !owner.reversesInTap(self)) else { return }
+        Task { await applyInvert() }
+    }
+
+    var batteryID: String { "\(model.productID)-\(device?.locationID ?? 0)-\(device?.index ?? 0)" }
+
+    private func onChange() { owner.onChange() }
+
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }  // monotonic
 
     private func resetInputState() {
         pressed = []
@@ -246,6 +151,7 @@ final class Mouse {
         while current() {
             if await d.discover() {
                 guard current() else { return }
+                owner.sharedWheelChanged(by: self)
                 if let r = await d.call(feature: 0x2201, 1, [0]) { dpiRange = Self.parseDpiRange(r) ?? dpiRange }
                 guard current() else { return }
                 let timeoutsBefore = d.timeouts
@@ -255,6 +161,7 @@ final class Mouse {
                     // Not ok without a timeout: it answered and refused something. Retrying won't change
                     // that, so run with what it took.
                     needsConfigure = false
+                    reconcileInvert()   // another mouse on the receiver may have changed the answer meanwhile
                     if ok { applyProblem = nil }
                     status = ok ? "\(d.name) connected" : "\(d.name) connected (refused some settings)"
                     onChange()
@@ -276,44 +183,33 @@ final class Mouse {
         }
     }
 
-    // MARK: Sleep, wake and silent links
+    // MARK: Sleep, wake and silent links (Mice.swift decides when)
 
-    func systemWillSleep() { resetInputState() }
+    func willSleep() { resetInputState() }
 
-    /// After wake the BLE link may come back without a removal/arrival or a 0x1D4B request, and the
-    /// mouse may have dropped our diverts. Reconfigure (or look for it again) once it has had time to reconnect.
-    func systemDidWake() {
-        // A run from before the sleep may have written settings the mouse has lost since: it doesn't count.
+    /// A run from before the sleep may have written settings the mouse has lost since: it doesn't count.
+    func invalidateSetup() {
         configureTask?.cancel()
         configureTask = nil
         needsConfigure = true
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !closing, !screenLocked else { return }   // still locked: the unlock takes care of it
-            if device == nil { rescan(); return }
-            // Unless a reconnect, an unlock or the mouse itself already started one since.
-            if needsConfigure, configureTask == nil { resetInputState(); startConfigure() }
-        }
     }
 
-    /// While the screen is locked macOS refuses every write to the mouse (kIOReturnNotPermitted), although
-    /// it stays connected and its input still arrives. That is not a dead link: stop talking to it, and
-    /// catch up on unlock.
-    func setScreenLocked(_ locked: Bool) {
-        guard locked != screenLocked else { return }
-        screenLocked = locked
-        device?.paused = locked
-        mxLog("screen \(locked ? "locked: pausing" : "unlocked: resuming")")
+    /// Some time after wake, unless a reconnect, an unlock or the mouse itself already started a run since.
+    func configureAfterWake() {
+        if needsConfigure, configureTask == nil { resetInputState(); startConfigure() }
+    }
+
+    func screenLockChanged() {
+        device?.paused = screenLocked
         guard !closing else { return }
-        if locked {
+        if screenLocked {
             configureTask?.cancel()   // needsConfigure stays set if it wasn't done
             configureTask = nil
-        } else if device == nil {
-            rescan()
         } else if needsConfigure {
             resetInputState()
             startConfigure()
         } else {
+            reconcileInvert()          // a mouse may have left the receiver meanwhile
             Task { await refresh() }   // the battery level may be stale
         }
     }
@@ -323,7 +219,7 @@ final class Mouse {
     /// stuck in IOKit also stalls input, so nothing else would notice.) The ping queues behind a stuck
     /// write and times out too, so the three-in-a-row threshold is reached within seconds.
     private func probeUntilAnswered(_ d: HIDPPDevice) {
-        guard probing !== d, device === d, !closing, !screenLocked else { return }
+        guard !d.viaReceiver, probing !== d, device === d, !closing, !screenLocked else { return }
         probing = d
         Task { [weak self] in
             while let self, self.device === d, !self.closing, !self.screenLocked, d.consecutiveTimeouts > 0 {
@@ -338,19 +234,10 @@ final class Mouse {
 
     /// A link that stops answering without a removal event (Mouser hid_gesture.py does the same check):
     /// after three unanswered requests in a row, drop the session and attach again (at most once a minute).
+    /// Not behind a receiver: there the mouse may just be asleep, and the receiver reports real changes.
     private func checkAlive(_ d: HIDPPDevice) {
-        guard device === d, d.consecutiveTimeouts >= 3, Self.now - lastRecovery > 60, !closing, !screenLocked else { return }
-        lastRecovery = Self.now
-        mxLog("\(d.name) stopped answering; reconnecting")
-        d.invalidate()
-        device = nil
-        resetInputState()
-        battery = nil
-        applyProblem = nil
-        status = "\(d.name) stopped answering; reconnecting…"
-        onChange()
-        // Reopen the HID connection itself (a fresh manager) rather than wrapping the stalled handle again.
-        openManager()
+        guard !d.viaReceiver, device === d, d.consecutiveTimeouts >= 3, !closing, !screenLocked else { return }
+        owner.reopen(because: d.name)
     }
 
     // MARK: Applying settings
@@ -376,7 +263,7 @@ final class Mouse {
         await serialized { [self] in
             // Check between steps too, so quitting (or a screen lock) never waits behind the rest of a full apply.
             var ok = true
-            for step in [dpiNow, smartShiftNow, invertNow, divertsNow] as [() async -> Bool] {
+            for step in [dpiNow, pointerSpeedNow, smartShiftNow, invertNow, divertsNow] as [() async -> Bool] {
                 guard !closing, !screenLocked else { return false }
                 ok = await step() && ok
             }
@@ -384,6 +271,7 @@ final class Mouse {
         }
     }
     @discardableResult func applyDPI() async -> Bool { await fromMenu("pointer speed") { [self] in await dpiNow() } }
+    @discardableResult func applyPointerSpeed() async -> Bool { await fromMenu("pointer speed") { [self] in await pointerSpeedNow() } }
     @discardableResult func applyWheelMode() async -> Bool { await fromMenu("wheel mode") { [self] in await smartShiftNow() } }
     @discardableResult func applyInvert() async -> Bool { await fromMenu("scroll direction") { [self] in await invertNow() } }
     @discardableResult func applyDiverts() async -> Bool { await fromMenu("button setup") { [self] in await divertsNow() } }
@@ -409,6 +297,20 @@ final class Mouse {
         return await d.call(feature: 0x2201, 3, [0, UInt8(dpi >> 8), UInt8(dpi & 0xFF)]) != nil
     }
 
+    /// 0x2205 for mice without adjustable DPI: a 16-bit speed multiplier, 256 = ×1 (Solaar settings_templates.py
+    /// PointerSpeed: 0x002E…0x01FF, written with function 1).
+    private func pointerSpeedNow() async -> Bool {
+        guard let d = device else { return false }
+        guard !model.hasDPI, d.featureIndex[0x2205] != nil else { return true }
+        let v = Self.pointerSpeedValue(store.config.m720PointerSpeed)
+        return await d.call(feature: 0x2205, 1, [UInt8(v >> 8), UInt8(v & 0xFF)]) != nil
+    }
+
+    static func pointerSpeedValue(_ multiplier: Double) -> Int {
+        guard multiplier.isFinite else { return 0x100 }
+        return Int((min(max(multiplier, 0), 2) * 256).rounded()).clamped(to: 0x2E...0x1FF)
+    }
+
     private func smartShiftNow() async -> Bool {
         guard let d = device else { return false }
         let c = store.config
@@ -432,9 +334,16 @@ final class Mouse {
         guard d.featureIndex[0x2121] != nil else { return true }
         guard let r = await d.call(feature: 0x2121, 1), r.count >= 3 else { return false }
         var mode = r[0] & ~0x05
-        if store.config.wheelReversed { mode |= 0x04 }
-        if mode == r[0] { return true }
-        return await d.call(feature: 0x2121, 2, [mode, r[1], r[2]]) != nil
+        let invert = store.config.wheelReversed && !owner.reversesInTap(self)
+        if invert { mode |= 0x04 }
+        if mode != r[0] {
+            guard await d.call(feature: 0x2121, 2, [mode, r[1], r[2]]) != nil else { return false }
+        }
+        if device === d {
+            invertedInFirmware = invert
+            reconcileInvert()   // the answer may have changed while this was on its way
+        }
+        return true
     }
 
     private func divertsNow() async -> Bool {
@@ -450,11 +359,12 @@ final class Mouse {
         // the button without it, so movement can never cancel the click.
         let directionsUsed = Self.directionsUsed(c)
         let gestureFlags = directionsUsed ? Divert.onWithRawXY : (c.gestureClick != "none" ? Divert.onNoRawXY : Divert.off)
-        // The mode-shift button is left native: the mouse's own firmware then toggles ratchet/free-spin.
+        // Left native: the 2S's mode-shift button (its firmware toggles ratchet/free-spin) and the M720's wheel tilt
+        // (arrives as plain horizontal scrolling, like the 2S's thumb wheel).
         let plan: [(UInt16, UInt8)] = [(CID.back, canAct ? Divert.on : Divert.off),
                                        (CID.forward, canAct ? Divert.on : Divert.off),
-                                       (CID.gesture, canAct ? gestureFlags : Divert.off),
-                                       (CID.modeShift, Divert.off)]
+                                       (model.gesture, canAct ? gestureFlags : Divert.off)]
+            + model.native.map { ($0, Divert.off) }
         var ok = true
         for (cid, flags) in plan where !closing {
             ok = await d.call(feature: 0x1B04, 3, [UInt8(cid >> 8), UInt8(cid & 0xFF), flags, 0, 0, 0]) != nil && ok
@@ -480,16 +390,15 @@ final class Mouse {
 
     /// Quitting: stop all other writes, wait for any running apply, then hand every button back to the
     /// mouse (also clearing a persistent divert, falling back to the plain flags if that's refused).
-    /// The caller bounds the total time.
+    /// Mice sets `closing` first; the app bounds the total time.
     func shutdown() async {
-        closing = true
         device?.beginShutdown()   // pending reads/applies fail at once; only the restore below goes to the mouse
         await serialized(force: true) { [self] in
             guard let d = device, d.featureIndex[0x1B04] != nil else { return true }
             // One short attempt per button first (a BLE round trip takes tens of ms), so a lost answer for
             // one can't use up the quit deadline before the others are tried; then the plain flags for any that failed.
             var failed: [UInt16] = []
-            for cid in [CID.back, CID.forward, CID.gesture, CID.modeShift] {
+            for cid in [CID.back, CID.forward, model.gesture] + model.native {
                 let p = [UInt8(cid >> 8), UInt8(cid & 0xFF), Divert.offNotPersistent, 0, 0, 0]
                 if !(await d.callOnce(feature: 0x1B04, 3, p, timeout: 0.3)) { failed.append(cid) }
             }
@@ -550,7 +459,7 @@ final class Mouse {
         switch cid {
         case CID.back: Actions.perform(c.back)
         case CID.forward: Actions.perform(c.forward)
-        case CID.gesture:
+        case model.gesture:
             // The first raw-XY report of a hold carries motion the sensor gathered since the last report,
             // i.e. the hand's return stroke from the previous gesture (OpenLogi session/gesture/accum.rs).
             gesture = GestureState(active: true, skipFirstSample: true)
@@ -559,7 +468,7 @@ final class Mouse {
     }
 
     private func release(_ cid: UInt16) {
-        guard cid == CID.gesture else { return }
+        guard cid == model.gesture else { return }
         if gesture.active && !gesture.fired { Actions.perform(store.config.gestureClick) }
         gesture.active = false
     }
@@ -575,7 +484,7 @@ final class Mouse {
         // Raw XY that's still on from an earlier setup must not turn a click into a "stroke".
         guard gesture.active, Self.directionsUsed(store.config) else { return }
         if gesture.skipFirstSample { gesture.skipFirstSample = false; return }
-        let c = store.config, t = max(c.gestureThreshold, 20)
+        let c = store.config, t = max(Int(Double(min(max(c.gestureThreshold, 0), 30_000)) * model.gestureScale), 20)
         gesture.x += dx
         if !gesture.firedVertical { gesture.y += dy }  // after up/down fired, only left/right can follow
         if abs(gesture.x) >= t && abs(gesture.x) >= abs(gesture.y) {
@@ -627,4 +536,8 @@ final class Mouse {
         guard let lo = values.min(), let hi = values.max(), lo < hi else { return nil }
         return lo...hi
     }
+}
+
+private extension Int {
+    func clamped(to r: ClosedRange<Int>) -> Int { Swift.min(Swift.max(self, r.lowerBound), r.upperBound) }
 }

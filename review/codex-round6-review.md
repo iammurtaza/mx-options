@@ -1,0 +1,17 @@
+1. **High — `Mice.swift:120–125,246–252`, `Mouse.swift:376`.** A stalled Bluetooth mouse triggers a manager reopen that discards *both* mice, including a healthy mouse whose buttons are diverted. Quit before rediscovery finishes and the healthy mouse gets no restore requests because its session or feature table is gone. Preserve healthy sessions through recovery, or retain their restore information until replacements are ready. **Confidence: high.**
+
+2. **High — `Receiver.swift:54–68,93`, `Mice.swift:165–166`.** Receiver initialization is fire-and-forget. If notification enablement or enumeration fails transiently, the write failure is merely logged, and receiver-addressed `0x8F` errors go to nonexistent slot `0xFF`. An already-awake mouse can remain undiscovered indefinitely until another rescan trigger. Handle receiver register replies/errors and retry failed initialization with backoff. **Confidence: high.**
+
+3. **High — `HIDPP.swift:218–221,334–336`, `Mouse.swift:225`, `Mice.swift:185`.** Every `0x8F` becomes `.unreachable`, including `0x08` (`UNKNOWN_DEVICE`). If an unpair notification was missed, the nonexistent slot remains attached and blocks the same model arriving over Bluetooth. Solaar explicitly distinguishes this error from temporary unreachability. Remove the stale slot on confirmed `UNKNOWN_DEVICE` and rescan both transports. **Confidence: high.**
+
+4. **Medium — `Mice.swift:203–209,235–241`.** Easy-Switch between two connected receivers loses the session if the new receiver reports online before the old reports offline. The first event is discarded by model deduplication. The subsequent removal rescans Bluetooth, but existing receivers are skipped by `attachReceiver`. Re-enumerate other receivers on slot removal, or retain pending online candidates. **Confidence: high.**
+
+5. **Medium — `App.swift:79–84`, `HIDPP.swift:116–124`.** Both mice on one receiver share a registry ID. The last mouse attached overwrites the other's scroll policy. An M720 without hardware inversion can consequently lose reversal, or its software reversal can cancel the 2S's firmware reversal. Tilt thresholds also depend on arrival order. Group by receiver and coordinate firmware/software reversal with one deterministic shared policy. **Confidence: high.**
+
+6. **Medium — `Scroll.swift:110–113,245–247,359–375`.** Swipe accumulation and cooldown are shared across even independently identifiable mice. One pending 2S thumb-wheel step followed within 350 ms by an opposite M720 tilt sums to zero, swallowing that tilt. A recent swipe on either mouse also suppresses the other. Keep swipe state per source device. **Confidence: high.**
+
+7. **Medium — `Scroll.swift:363–375`.** Two distinct opposite tilts within 600 ms produce only one swipe. The second is classified as a held-button repeat even though its direction proves it is a new tilt. Track repeat direction and immediately accept a reversal. For exact press/release detection, divert the tilt CIDs in swipe mode. **Confidence: high.**
+
+8. **Low — `Battery.swift:27`.** M720 low-battery alerts instruct the user to charge a replaceable-AA mouse. Use model-specific replacement wording. **Confidence: high.**
+
+**Verified by static review:** Bluetooth 2S report addressing, M720 IDs/CIDs and `0x2205` encoding, receiver link byte offsets, callback lifetime protection, parallel quit restoration and the unplugged-alert predicate look correct. Hardware behavior remains unverified.
