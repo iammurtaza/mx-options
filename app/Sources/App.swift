@@ -1,4 +1,4 @@
-// MX Options: a small menu bar replacement for Logi Options+ (MX Master 2S and M720 Triathlon, over Bluetooth or a Unifying receiver).
+// MX Options: a small menu bar replacement for Logi Options+ (MX Master 2S, M720 Triathlon and M585/M590, over Bluetooth or a Unifying receiver).
 import AppKit
 import ServiceManagement
 import IOKit.hid
@@ -167,9 +167,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let c = store.config
 
-        // Settings that only one of the mice has are shown while it's connected (the 2S's also when neither is).
+        // Settings that only some of the mice have are shown while one is connected (the 2S's also when none is).
         let models = mice.mice.map(\.model)
-        let m720 = models.contains(.m720), master = models.contains(.master2S) || models.isEmpty
+        let master = models.contains(.master2S) || models.isEmpty
+        let multiplied = MouseModel.all.filter { $0.speedMultiplier != nil && models.contains($0) }
+        let tilts = models.contains { !$0.hasThumbWheel }
+        func speedTitle(_ m: MouseModel) -> String {
+            multiplied.count + (master ? 1 : 0) > 1 ? "\(m.shortName) pointer speed" : "Pointer speed"
+        }
 
         if mice.mice.isEmpty { menu.addItem(info(mice.status)) }
         for m in mice.mice {
@@ -184,19 +189,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let range = mice.mice.first { $0.model == .master2S }?.dpiRange ?? 200...4000
             var dpis = [400, 800, 1000, 1200, 1500, 1750, 2000, 2500, 3000, 4000].filter { range.contains($0) }
             if !dpis.contains(c.dpi) { dpis = (dpis + [c.dpi]).sorted() }
-            menu.addItem(submenu((m720 ? "MX Master pointer speed" : "Pointer speed") + ": \(c.dpi) DPI", dpis.map { dpi in
+            menu.addItem(submenu(speedTitle(.master2S) + ": \(c.dpi) DPI", dpis.map { dpi in
                 item("\(dpi) DPI", checked: dpi == c.dpi) { [weak self] in
                     self?.store.update { $0.dpi = dpi }; self?.mice.apply { await $0.applyDPI() }
                 }
             }))
         }
-        if m720 {
+        for model in multiplied {
+            guard let setting = model.speedMultiplier else { continue }
+            let speed = c[keyPath: setting]
             var speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
-            if !speeds.contains(c.m720PointerSpeed) { speeds = (speeds + [c.m720PointerSpeed]).sorted() }
+            if !speeds.contains(speed) { speeds = (speeds + [speed]).sorted() }
             func label(_ v: Double) -> String { "×" + v.formatted(.number.precision(.fractionLength(0...2))) }
-            menu.addItem(submenu((master ? "M720 pointer speed" : "Pointer speed") + ": \(label(c.m720PointerSpeed))", speeds.map { v in
-                item(label(v), checked: v == c.m720PointerSpeed) { [weak self] in
-                    self?.store.update { $0.m720PointerSpeed = v }; self?.mice.apply { await $0.applyPointerSpeed() }
+            menu.addItem(submenu(speedTitle(model) + ": \(label(speed))", speeds.map { v in
+                item(label(v), checked: v == speed) { [weak self] in
+                    self?.store.update { $0[keyPath: setting] = v }; self?.mice.apply { await $0.applyPointerSpeed() }
                 }
             }))
         }
@@ -269,13 +276,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Buttons
         menu.addItem(actionMenu("Back button", c.back) { v in { $0.back = v } })
         menu.addItem(actionMenu("Forward button", c.forward) { v in { $0.forward = v } })
-        menu.addItem(submenu("Gesture button", [
+        if models.isEmpty || models.contains(where: { $0.gesture != nil }) { menu.addItem(submenu("Gesture button", [
             actionMenu("Click", c.gestureClick) { v in { $0.gestureClick = v } },
             actionMenu("Hold + move up", c.gestureUp) { v in { $0.gestureUp = v } },
             actionMenu("Hold + move down", c.gestureDown) { v in { $0.gestureDown = v } },
             actionMenu("Hold + move left", c.gestureLeft) { v in { $0.gestureLeft = v } },
             actionMenu("Hold + move right", c.gestureRight) { v in { $0.gestureRight = v } },
-        ]))
+        ])) }
         var thumbItems: [NSMenuItem] = [
             item("Swipe between pages", checked: c.thumbWheel == "swipePages") { [weak self] in
                 self?.store.update { $0.thumbWheel = "swipePages" }
@@ -300,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }))
         }
-        menu.addItem(submenu(!m720 ? "Thumb wheel" : master ? "Thumb wheel / wheel tilt" : "Wheel tilt", thumbItems))
+        menu.addItem(submenu(!tilts ? "Thumb wheel" : master ? "Thumb wheel / wheel tilt" : "Wheel tilt", thumbItems))
 
         menu.addItem(.separator())
         menu.addItem(loginItem())

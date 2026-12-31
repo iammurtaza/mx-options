@@ -1,7 +1,7 @@
 # MX Options
 
-A small native macOS menu bar app that replaces Logitech Options+ for an **MX Master 2S** and an
-**M720 Triathlon**, over Bluetooth LE or a Unifying receiver (one of each at a time).
+A small native macOS menu bar app that replaces Logitech Options+ for an **MX Master 2S**, an
+**M720 Triathlon** and an **M585/M590**, over Bluetooth LE or a Unifying receiver (one of each at a time).
 One process, ~25 MB, no updater, no telemetry. Swift + AppKit + IOKit, ~2,500 lines, no dependencies.
 
 ## What it does
@@ -9,7 +9,7 @@ One process, ~25 MB, no updater, no telemetry. Swift + AppKit + IOKit, ~2,500 li
   click / hold-and-move up, down, left, right (Mission Control, App Exposé, switch desktops, shortcuts…).
 - **Pointer speed** (`0x2201` DPI), **SmartShift** (`0x2110`) with sensitivity, ratchet/free-spin,
   **reverse wheel** in firmware (`0x2121`, trackpad unaffected).
-- **Smooth scrolling** for the 2S only (other mice and trackpads untouched), speed + flick acceleration,
+- **Smooth scrolling** for the supported mice only (other mice and trackpads untouched), speed + flick acceleration,
   per-app opt-out (terminals by default), optional trackpad-style scroll phases.
 - **Thumb wheel** → swipe between pages or (smooth) horizontal scroll, with per-app overrides.
 - **Battery** in the menu bar plus low-battery notifications.
@@ -17,7 +17,8 @@ One process, ~25 MB, no updater, no telemetry. Swift + AppKit + IOKit, ~2,500 li
 
 ## Differences between the mice
 - The M720 has no adjustable DPI or SmartShift: it gets a pointer-speed multiplier (`0x2205`) instead.
-- Tilting its wheel is treated like the 2S's thumb wheel. Units without `0x2121` have the wheel reversed in the scroll tap.
+- The M585/M590 is the same in that respect, with its own multiplier. It has no gesture button and no `0x2121`.
+- Tilting the wheel of either is treated like the 2S's thumb wheel. Units without `0x2121` have the wheel reversed in the scroll tap.
 - Behind a receiver, scroll events don't say which mouse sent them: any other mouse on the same receiver gets the
   same scroll treatment while a supported one is on.
 

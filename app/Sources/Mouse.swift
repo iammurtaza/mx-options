@@ -8,31 +8,38 @@ import ApplicationServices
 enum CID {
     static let back: UInt16 = 0x53, forward: UInt16 = 0x56
     static let gesture2S: UInt16 = 0xC3, modeShift: UInt16 = 0xC4             // MX Master 2S, read by probe/
-    static let gestureM720: UInt16 = 0xD0, tiltLeft: UInt16 = 0x5B, tiltRight: UInt16 = 0x5D  // M720 (Solaar dump, Options+ slots)
+    static let gestureM720: UInt16 = 0xD0, tiltLeft: UInt16 = 0x5B, tiltRight: UInt16 = 0x5D  // M720 (Solaar dump, Options+ slots); tilt also M585/M590
 }
 
 /// What differs between the supported mice. Other Logitech devices are ignored, so they never receive
 /// settings or button diverts meant for these.
 struct MouseModel: Equatable {
     let name: String
+    let shortName: String             // for the menu, when more than one mouse is connected
     let productID: Int                // over Bluetooth LE
     let wirelessID: Int               // behind a Unifying receiver
-    let gesture: UInt16
+    let gesture: UInt16?              // nil: no gesture button
     let native: [UInt16]              // controls we make sure are not diverted
     let gestureScale: Double          // × gestureThreshold, which was tuned at the 2S's 1750 DPI
-    let hasDPI: Bool                  // 0x2201; otherwise only the 0x2205 speed multiplier
+    let speedMultiplier: WritableKeyPath<Config, Double>?   // its 0x2205 setting; nil: adjustable DPI (0x2201) instead
     let hasThumbWheel: Bool           // otherwise the wheel tilts
     let rechargeable: Bool
 
-    static let master2S = MouseModel(name: "MX Master 2S", productID: 0xB019, wirelessID: 0x4069, gesture: CID.gesture2S,
-                                     native: [CID.modeShift], gestureScale: 1, hasDPI: true, hasThumbWheel: true, rechargeable: true)
+    static let master2S = MouseModel(name: "MX Master 2S", shortName: "MX Master", productID: 0xB019, wirelessID: 0x4069,
+                                     gesture: CID.gesture2S, native: [CID.modeShift], gestureScale: 1, speedMultiplier: nil,
+                                     hasThumbWheel: true, rechargeable: true)
     /// No 0x2201, 0x2110/0x2111 or 0x2150 (Solaar docs/devices, "M720 … B015" and "… 405E"): fixed 1000 DPI with a
     /// speed multiplier, a mechanical ratchet/free-spin switch, and a wheel that tilts for horizontal scrolling.
     /// Only one of those two units had 0x2121, so whether it can reverse its wheel is asked, not assumed.
-    static let m720 = MouseModel(name: "M720 Triathlon", productID: 0xB015, wirelessID: 0x405E, gesture: CID.gestureM720,
-                                 native: [CID.tiltLeft, CID.tiltRight], gestureScale: 1000.0 / 1750, hasDPI: false,
-                                 hasThumbWheel: false, rechargeable: false)
-    static let all = [master2S, m720]
+    static let m720 = MouseModel(name: "M720 Triathlon", shortName: "M720", productID: 0xB015, wirelessID: 0x405E,
+                                 gesture: CID.gestureM720, native: [CID.tiltLeft, CID.tiltRight], gestureScale: 1000.0 / 1750,
+                                 speedMultiplier: \.m720PointerSpeed, hasThumbWheel: false, rechargeable: false)
+    /// One mouse sold under two names. Like the M720, but without a gesture button and with no 0x2121 at all
+    /// (Solaar docs/devices, "M585-M590 406B", which also names B01B as its Bluetooth id, as libratbag does).
+    static let m585 = MouseModel(name: "M585/M590", shortName: "M585/M590", productID: 0xB01B, wirelessID: 0x406B,
+                                 gesture: nil, native: [CID.tiltLeft, CID.tiltRight], gestureScale: 1,
+                                 speedMultiplier: \.m585PointerSpeed, hasThumbWheel: false, rechargeable: false)
+    static let all = [master2S, m720, m585]
 }
 
 /// Carries a CF object across to the main actor (CF objects are thread-safe to retain and compare).
@@ -313,8 +320,8 @@ final class Mouse {
     /// PointerSpeed: 0x002E…0x01FF, written with function 1).
     private func pointerSpeedNow() async -> Bool {
         guard let d = device else { return false }
-        guard !model.hasDPI, d.featureIndex[0x2205] != nil else { return true }
-        let v = Self.pointerSpeedValue(store.config.m720PointerSpeed)
+        guard let setting = model.speedMultiplier, d.featureIndex[0x2205] != nil else { return true }
+        let v = Self.pointerSpeedValue(store.config[keyPath: setting])
         return await d.call(feature: 0x2205, 1, [UInt8(v >> 8), UInt8(v & 0xFF)]) != nil
     }
 
@@ -371,11 +378,11 @@ final class Mouse {
         // the button without it, so movement can never cancel the click.
         let directionsUsed = Self.directionsUsed(c)
         let gestureFlags = directionsUsed ? Divert.onWithRawXY : (c.gestureClick != "none" ? Divert.onNoRawXY : Divert.off)
-        // Left native: the 2S's mode-shift button (its firmware toggles ratchet/free-spin) and the M720's wheel tilt
-        // (arrives as plain horizontal scrolling, like the 2S's thumb wheel).
+        // Left native: the 2S's mode-shift button (its firmware toggles ratchet/free-spin) and the wheel tilt of
+        // the M720 and M585/M590 (arrives as plain horizontal scrolling, like the 2S's thumb wheel).
         let plan: [(UInt16, UInt8)] = [(CID.back, canAct ? Divert.on : Divert.off),
-                                       (CID.forward, canAct ? Divert.on : Divert.off),
-                                       (model.gesture, canAct ? gestureFlags : Divert.off)]
+                                       (CID.forward, canAct ? Divert.on : Divert.off)]
+            + [model.gesture].compactMap { $0 }.map { ($0, canAct ? gestureFlags : Divert.off) }
             + model.native.map { ($0, Divert.off) }
         var ok = true
         for (cid, flags) in plan where !closing {
@@ -410,7 +417,7 @@ final class Mouse {
             // One short attempt per button first (a BLE round trip takes tens of ms), so a lost answer for
             // one can't use up the quit deadline before the others are tried; then the plain flags for any that failed.
             var failed: [UInt16] = []
-            for cid in [CID.back, CID.forward, model.gesture] + model.native {
+            for cid in [CID.back, CID.forward] + [model.gesture].compactMap({ $0 }) + model.native {
                 let p = [UInt8(cid >> 8), UInt8(cid & 0xFF), Divert.offNotPersistent, 0, 0, 0]
                 if !(await d.callOnce(feature: 0x1B04, 3, p, timeout: 0.3)) { failed.append(cid) }
             }
@@ -471,7 +478,7 @@ final class Mouse {
         switch cid {
         case CID.back: Actions.perform(c.back)
         case CID.forward: Actions.perform(c.forward)
-        case model.gesture:
+        case _ where cid == model.gesture:
             // The first raw-XY report of a hold carries motion the sensor gathered since the last report,
             // i.e. the hand's return stroke from the previous gesture (OpenLogi session/gesture/accum.rs).
             gesture = GestureState(active: true, skipFirstSample: true)

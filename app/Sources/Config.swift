@@ -12,6 +12,7 @@ func mxLog(_ message: String) { logger.notice("\(message, privacy: .public)") }
 struct Config: Codable, Equatable {
     var dpi = 1750                    // MX Master 2S
     var m720PointerSpeed = 1.0        // M720: its DPI is fixed; this multiplies the pointer speed (0.18…2)
+    var m585PointerSpeed = 1.0        // M585/M590: the same
     var wheelMode = "smartShift"      // smartShift | ratchet | freeSpin
     var smartShiftThreshold = 11      // 1…254; higher = needs a faster flick to free-spin. Device default 16.
     var wheelReversed = false         // reverse the main wheel of these mice (trackpad unaffected)
@@ -33,7 +34,7 @@ struct Config: Codable, Equatable {
     var gestureLeft = "desktopLeft"
     var gestureRight = "desktopRight"
     var gestureThreshold = 250        // raw sensor counts the mouse must move while the gesture button is held
-    var thumbWheel = "swipePages"     // swipePages | scroll; also the M720's wheel tilt
+    var thumbWheel = "swipePages"     // swipePages | scroll; also the wheel tilt of the M720 and M585/M590
     var thumbWheelReversed = false
     var thumbWheelApps: [String: String] = [:]   // bundle id → swipePages | scroll, overriding thumbWheel
 
@@ -46,6 +47,7 @@ struct Config: Codable, Equatable {
         func get<T: Decodable>(_ k: CodingKeys, _ def: T) throws -> T { try c.decodeIfPresent(T.self, forKey: k) ?? def }
         dpi = try get(.dpi, d.dpi)
         m720PointerSpeed = try get(.m720PointerSpeed, d.m720PointerSpeed)
+        m585PointerSpeed = try get(.m585PointerSpeed, d.m585PointerSpeed)
         wheelMode = try get(.wheelMode, d.wheelMode)
         smartShiftThreshold = try get(.smartShiftThreshold, d.smartShiftThreshold)
         wheelReversed = try get(.wheelReversed, d.wheelReversed)

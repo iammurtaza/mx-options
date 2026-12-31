@@ -4,8 +4,9 @@
 //     every scroll as continuous events); the easing here is our own.
 //  2. Thumb wheel → swipe between pages (or smooth horizontal scrolling), per app if configured.
 //     The 2S has no HID++ thumb-wheel feature (0x2150), so the thumb wheel arrives as plain
-//     horizontal line scrolling, which we swallow and turn into swipes. So does tilting the M720's wheel.
-//  3. Reversing the wheel of a mouse that can't do it itself (some M720s).
+//     horizontal line scrolling, which we swallow and turn into swipes. So does tilting the
+//     wheel of the M720 or M585/M590.
+//  3. Reversing the wheel of a mouse that can't do it itself (M585/M590, some M720s).
 // Only notched events from our mice are touched: other mice, trackpads and Magic Mouse
 // pass straight through, and so do scrolls with ⌘/⌃/⌥/⇧ held (zoom, horizontal scroll, etc.).
 //
