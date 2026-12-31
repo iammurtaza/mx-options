@@ -147,10 +147,13 @@ final class Mouse {
     private func configure(_ d: HIDPPDevice) async {
         // False once this run was replaced or cancelled, the mouse went away, or we're quitting.
         func current() -> Bool { !Task.isCancelled && device === d && !closing }
+        let started = Self.now
         var attempt = 1
         while current() {
-            if await d.discover() {
-                guard current() else { return }
+            let refusalsBefore = d.refusals
+            let answered = await d.discover()
+            guard current() else { return }
+            if answered {
                 owner.sharedWheelChanged(by: self)
                 if let r = await d.call(feature: 0x2201, 1, [0]) { dpiRange = Self.parseDpiRange(r) ?? dpiRange }
                 guard current() else { return }
@@ -168,12 +171,21 @@ final class Mouse {
                     await refresh()
                     return
                 }
-                status = "\(d.name) didn't accept settings; retrying"
-                onChange()
+            }
+            if d.refusals != refusalsBefore {
+                // macOS goes on refusing writes for a moment after the unlock: ask again soon, for the first 10 s.
+                if Self.now - started < 10 {
+                    let connecting = "Connecting to \(d.name)…"
+                    if status != connecting { status = connecting; onChange() }
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
+                }
+                status = "macOS is blocking access to \(d.name); retrying"
             } else {
-                guard current() else { return }
-                status = "\(d.name) is not answering"
-                onChange()
+                status = answered ? "\(d.name) didn't accept settings; retrying" : "\(d.name) is not answering"
+            }
+            onChange()
+            if !answered {
                 checkAlive(d)   // throttled: reopens the connection at most once a minute
                 guard current() else { return }
             }

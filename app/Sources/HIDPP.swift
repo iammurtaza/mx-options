@@ -44,6 +44,10 @@ final class HIDPPDevice {
     // are transient and counted in `timeouts`).
     private(set) var consecutiveTimeouts = 0
     private(set) var timeouts = 0
+    /// Requests macOS itself refused to send (kIOReturnNotPermitted; also counted in `timeouts`). It does so
+    /// while the screen is locked and for a moment after it reports the unlock. Says nothing about the link.
+    private(set) var refusals = 0
+    private var refusing = false   // the last request was refused (so a series is logged once)
     /// Set when quitting (beginShutdown): no retries, and every request except an urgent one fails at
     /// once, so restoring the buttons gets the remaining time.
     private(set) var noRetries = false
@@ -61,7 +65,7 @@ final class HIDPPDevice {
     /// One queue per device, so a write stuck on an old connection can't hold up a new one.
     private let writeQueue = DispatchQueue(label: "local.mx-options.hidpp-write", qos: .userInitiated)
 
-    fileprivate enum Reply { case ok([UInt8]), error(UInt8), timeout, unreachable, paused, closed }
+    fileprivate enum Reply { case ok([UInt8]), error(UInt8), timeout, refused, unreachable, paused, closed }
     private struct Waiter {
         let feat: UInt8, funcSw: UInt8, id: Int
         let urgent: Bool, replyTimeout: Double
@@ -196,7 +200,16 @@ final class HIDPPDevice {
     func call(_ feat: UInt8, _ fn: UInt8, _ params: [UInt8] = []) async -> [UInt8]? {
         var busyRetries = 0, timeoutRetries = 0
         while true {
-            switch await enqueue(feat, fn, params) {
+            let reply = await enqueue(feat, fn, params)
+            if case .refused = reply {
+                if !refusing { mxLog("macOS refuses writes to \(name) for now") }
+                refusing = true
+                refusals += 1
+                timeouts += 1
+                return nil
+            }
+            refusing = false
+            switch reply {
             case .ok(let p):
                 consecutiveTimeouts = 0
                 return p
@@ -226,7 +239,7 @@ final class HIDPPDevice {
             case .paused:
                 timeouts += 1
                 return nil
-            case .closed:
+            case .refused, .closed:   // refused: handled above
                 return nil
             }
         }
@@ -304,7 +317,7 @@ final class HIDPPDevice {
     /// Element write on the device's write queue; the request's deadline runs on the main actor, so a
     /// stalled write only costs that request its timeout. A write whose request has already finished
     /// (timed out, failed, or the device went away / is quitting) is skipped. A failed write fails the
-    /// request at once (and call() retries it once).
+    /// request at once (and call() retries it once, unless macOS refused it).
     private func write(_ b: [UInt8], _ ctx: WriteContext) {
         guard !invalidated,
               let v = IOHIDValueCreateWithBytes(kCFAllocatorDefault, output, mach_absolute_time(), b, b.count)
@@ -316,6 +329,7 @@ final class HIDPPDevice {
             let result = IOHIDDeviceSetValue(ref, output, v)
             guard result != kIOReturnSuccess else { return }
             onMain {
+                if result == kIOReturnNotPermitted { ctx.device?.finish(ctx.id, .refused); return }
                 mxLog("HID++ write failed: 0x\(String(UInt32(bitPattern: result), radix: 16))")
                 ctx.device?.finish(ctx.id, .timeout)
             }
